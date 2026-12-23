@@ -1,0 +1,4 @@
+[submodule "dm-library"]
+	path = dm-library
+	url = https://github.com/andreasgoethals/DM_Library.git
+	branch = main
