@@ -1,0 +1,54 @@
+# Environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.mypy_cache/
+
+# Publish only individually reviewed Markdown summaries.
+/output/*
+!/output/All_Results.md
+!/output/CAPTIONS.md
+output_*/
+data/
+archive/
+*.sqlite3
+*.zip
+*.parquet
+*.npy
+*.npz
+
+# Model weights and checkpoints
+checkpoints/
+*.safetensors
+*.ckpt
+*.pt
+*.bin
+
+# Credentials and local configuration
+secrets/
+.env
+.env.*
+*.local.json
+.vsc-storage.local.json
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+/docs/
+/AGENTS.md
+/CLAUDE.md
+*.sqlite3-*
+*.db
+*.pth
+*.pkl
+*.sif

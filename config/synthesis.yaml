@@ -1,0 +1,9 @@
+# synthesis (formerly C_synthesis): Strands from the inside (experiment1) and from labels
+# (experiment2), beside DecisionLift's B1 zero-shot decision-model cohort. Reads verified
+# exports only; no inference, training or VSC change.
+phase: synthesis
+version: 1
+reads:
+  experiment1: experiment1_export.zip
+  experiment2: experiment2_export.zip
+  decisionlift: B1  # pending a verified public cohort on the matching seven predictors

@@ -1,0 +1,68 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "decisionsubtext"
+version = "0.1.0"
+description = "Whether a typed decision model's hidden states and label-trained adaptations carry tabular-prediction signal beyond its answer probabilities"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Andreas Goethals" }]
+
+# DecisionLift's verified runtimes are CPython 3.12; keep the same interpreter range.
+requires-python = ">=3.12,<3.13"
+
+dependencies = [
+    "decisionlift[evaluation] @ https://github.com/andreasgoethals/DecisionLift/archive/bab467ae84fbc51033425ca00b367aea6c50b3b4.zip",
+    "numpy==2.5.4", "pandas==2.3.3", "pyyaml==6.0.3", "matplotlib==3.11.2",
+    "scikit-learn==1.9.1", "scipy==1.18.1", "pyarrow==25.0.1",
+    "tqdm==4.70.1", "psutil==7.2.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "strands-decider @ https://github.com/strands-labs/strands-decider/archive/b9fc83626bcca822d00f822d6c2e151b8d244ee9.zip",
+    "transformers==5.17.0", "peft==0.21.0", "accelerate==1.15.0",
+    "pytest==9.1.1", "ruff==0.17.0", "packaging==26.3", "torch==2.12.1",
+    "nbclient>=0.10,<1", "nbformat>=5.10,<6", "ipykernel>=6.29,<8", "ipython>=8,<10",
+]
+notebooks = ["ipython>=8,<10", "ipykernel>=6.29,<8", "jupyterlab>=4,<5", "nbclient>=0.10,<1", "nbformat>=5.10,<6"]
+strands = ["strands-decider[cuda] @ https://github.com/strands-labs/strands-decider/archive/b9fc83626bcca822d00f822d6c2e151b8d244ee9.zip ; sys_platform == 'linux'"]
+# Training dependencies alone do not qualify a site runtime.
+training = ["torch==2.12.1", "safetensors>=0.6", "peft==0.21.0"]
+
+[project.urls]
+Repository = "https://github.com/andreasgoethals/DecisionSubtext"
+DecisionLift = "https://github.com/andreasgoethals/DecisionLift"
+
+# Keep checkout tooling outside the installed research package.
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["decisionsubtext*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["dm-library", "vsc-library", "notebooks", "output", ".venv", "venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "NPY"]
+ignore = [
+    "E501",    # line length is the formatter's job, not the linter's
+    "B905",    # zip(strict=) noise in numeric code
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["decisionsubtext"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+norecursedirs = ["dm-library", "vsc-library", "output", "data", ".venv", "venv", "notebooks"]
+markers = [
+    "slow: takes more than a few seconds",
+    "gpu: requires CUDA; skipped on the local dev machine",
+]

@@ -1,0 +1,28 @@
+{
+  "url": "https://raw.githubusercontent.com/andreasgoethals/DM_Library/4574eea0c2ce6646b5d2e9c7f53a6ef3882c368c/repositories/StrandsDecider.txt",
+  "sha256": "6cffc5488905b8c2b4430170a193f5476590e78b61bac9a19256071ae58ba28b",
+  "lines": {
+    "6209": "head_dropout: 0.05",
+    "6213": "lora_r: 16",
+    "6214": "lora_alpha: 32",
+    "6217": "lora_targets: [\"q_proj\", \"k_proj\", \"v_proj\", \"o_proj\", \"gate_proj\", \"up_proj\", \"down_proj\",",
+    "6222": "micro_batch_size: 8",
+    "6223": "grad_accum: 4",
+    "6224": "lr: 0.0001",
+    "6225": "head_lr: 0.001",
+    "6226": "weight_decay: 0.01",
+    "6227": "warmup_ratio: 0.03",
+    "6228": "max_grad_norm: 1.0",
+    "6229": "gradient_checkpointing: false",
+    "6231": "shuffle_options: true",
+    "6234": "ordinal_smoothing: 0.1",
+    "6235": "reverse_score_prob: 0.5",
+    "6238": "seed: 0",
+    "29864": "lora_dropout: float = 0.05",
+    "52184": "bf16_autocast: bool = False",
+    "52242": "adam_betas: tuple[float, float] = (0.9, 0.95)",
+    "52401": "c.temperature, c.temperature_by_kind = 1.0, {}",
+    "52516": "return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))",
+    "52673": "torch.backends.cuda.enable_cudnn_sdp(False)"
+  }
+}

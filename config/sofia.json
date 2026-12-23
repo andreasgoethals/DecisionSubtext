@@ -1,0 +1,86 @@
+{
+  "decisionlift": "bab467ae84fbc51033425ca00b367aea6c50b3b4",
+  "catalog_sha256": "aa9291fdbdaf4f4c14e4f191c829c07d4f67291aee4fc51dc101f41669b4e776",
+  "variant": "documented",
+  "design": {
+    "candidate_version": "direct-evidence-review-v3",
+    "accepted_version": "directional-v2",
+    "semantics_catalog": "dataset_semantics",
+    "documented_version": "documented-task-v3",
+    "documentary_definitions": {}
+  },
+  "b1": {
+    "BIN_TEXT_FAKE_JOB_POSTING": {
+      "rows": 12725,
+      "split_id": "169e3a4d1274134a209ad8d23fb70d422bf70b2a82ba31d9aef09c4cf3bb6733"
+    },
+    "BIN_TEXT_JIGSAW_TOXICITY": {
+      "rows": 100000,
+      "split_id": "9bca15729b502f1f4d96f63040da4bbd8176b21745431f90d75e5d7a709a5d4e"
+    },
+    "BIN_TEXT_KICKSTARTER_FUNDING": {
+      "rows": 86502,
+      "split_id": "bde13fd0152ce7d5df5c7777cab8538f2d1b8f00a4ece13fa19141eb1d870994"
+    },
+    "MUL_TEXT_DATA_SCIENTIST_SALARY": {
+      "rows": 15841,
+      "split_id": "8a697535239b7d4b1000ebf963a3650879402850e5baab55326bd9c9afbd7487"
+    },
+    "MUL_TEXT_MICHELIN_RESTAURANTS": {
+      "rows": 18843,
+      "split_id": "ea72c70fd71d16bdbc45c825073e847ad3e618516ae0133ad376a9e405fc877d"
+    },
+    "MUL_TEXT_PRODUCT_SENTIMENT": {
+      "rows": 5091,
+      "split_id": "fc0c22334a27f16857e17385cccb63893860a262cd22c3d89151da0c1503c7a0"
+    },
+    "MUL_TEXT_US_ACCIDENTS": {
+      "rows": 100001,
+      "split_id": "0d8b706e85100ff687233be9d82b51d8f05d8b3a83482e99b686144dab25a37b"
+    },
+    "MUL_TEXT_WINE_REVIEW": {
+      "rows": 84123,
+      "split_id": "ebdc4d3d0e009fc57f0fdc56202fa3a2c55d2d1b51b2e790178c1b46c45fb15a"
+    },
+    "MUL_TEXT_WOMEN_CLOTHING_REVIEW": {
+      "rows": 18788,
+      "split_id": "1e049c8decb74b88bfbc460223abb68339a9e2f6fe5748c42afa3b859c8610aa"
+    },
+    "REG_TEXT_BABIES_PRICES": {
+      "rows": 5085,
+      "split_id": "fa6e6194936fa612e6f6fc10945474da2e931c8940e8b6ff4460cc4e0e6472b7"
+    },
+    "REG_TEXT_BOOK_PRICE": {
+      "rows": 4989,
+      "split_id": "ae0346bd9b18cf8a0ea1fa6f65d41ff4136f6dbde1fb58d743617cdc6f0b8e62"
+    },
+    "REG_TEXT_BOOK_READABILITY": {
+      "rows": 4724,
+      "split_id": "312d4a587957e9a372654f3b4ae209bb0a6cd289103ca50a2b5369f21337dea2"
+    },
+    "REG_TEXT_MERCARI_MARKETPLACE": {
+      "rows": 100000,
+      "split_id": "991067177eb06112fb209141d3b787951c30577767b542ebf36b83578fc342e1"
+    },
+    "REG_TEXT_MONTGOMERY_SALARIES": {
+      "rows": 9228,
+      "split_id": "ee6b0c9dd7f203bc993a8e010b5e854fe75bf4bec1e3e2624027af73eb28ca98"
+    },
+    "REG_TEXT_ROTTEN_TOMATOES": {
+      "rows": 7158,
+      "split_id": "723249b7bdd4f548e883ce5d037c7501cba68dd607ecc670c4642e0308c5a537"
+    },
+    "REG_TEXT_SCIMAGOJR_IMPACT": {
+      "rows": 31136,
+      "split_id": "f5f63b44b5b43403845805b7895d867987fab87b1ffe8066c4a4b7d35e6afffa"
+    },
+    "REG_TEXT_VANCOUVER_SALARIES": {
+      "rows": 44574,
+      "split_id": "686cc0e7db11b2b3c80823da48c42d298619fc5bc405b1d329647ae05faaa909"
+    },
+    "REG_TEXT_VIDEO_GAMES_SALES": {
+      "rows": 16598,
+      "split_id": "f54b0a91f527250de35678fa51cc02dc442d666750f43a3aaa1efec9b325a9db"
+    }
+  }
+}
