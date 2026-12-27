@@ -11,8 +11,9 @@ from zipfile import ZipFile
 import numpy as np
 import pytest
 
-from decisionsubtext import adaptation, benchmark, hidden_states, history, paths
+from decisionsubtext import benchmark, history, paths
 from decisionsubtext.notebook import FigureSaver
+from decisionsubtext.strands import adaptation, hidden_states
 
 
 def test_history_atomic_roundtrip_and_conflicts(tmp_path, monkeypatch):
@@ -41,6 +42,14 @@ def test_history_atomic_roundtrip_and_conflicts(tmp_path, monkeypatch):
         assert reader.read("scores.npy") == vector.read_bytes()
     second = tmp_path / "second"
     history.publish(legacy, second)
+    index = second / history.INDEX
+    data = json.loads(index.read_bytes())
+    assert data["historical_only"]["C0"] == "experiment0"
+    data["schema"] = "decisionsubtext.history.v1"
+    data["historical_only"]["C0"] = "qualification"
+    index.write_text(json.dumps(data))
+    original = index.read_bytes()
+    assert history.verify(legacy, second)[0] == 2 and index.read_bytes() == original
     assert (second / history.PACK).read_bytes() == archive.read_bytes()
     vector.write_bytes(b"conflict")
     with pytest.raises(ValueError, match="Changed"):
@@ -90,63 +99,67 @@ def test_duplicate_extraction_rolls_back_whole_batch(tmp_path):
 
 def test_preserve_unowned_figures(tmp_path, monkeypatch):
     monkeypatch.setenv(paths.OUTPUT_ROOT_ENV, str(tmp_path))
-    folder = paths.figures_dir("qualification")
+    folder = paths.figures_dir("experiment0")
     folder.mkdir(parents=True)
     path = folder / "01_pilot.pdf"
     path.write_bytes(b"reviewed")
-    FigureSaver("qualification")
+    FigureSaver("experiment0")
     assert path.read_bytes() == b"reviewed"
 
 
-@pytest.mark.parametrize(
-    ("script", "args", "partition", "expected"),
-    [
-        (
-            "export",
-            ["experiment2"],
-            "batch_graniterapids",
-            "decisionsubtext.export --study experiment2",
-        ),
-        ("experiment1", ["DATASET"], "gpu_b200", "hidden_states --dataset DATASET --execute"),
-        ("experiment2", ["DATASET", "0", "head_only", "array"], "gpu_b200", "--part 2"),
-        (
-            "experiment2_finalize",
-            ["DATASET", "0", "lora_only"],
-            "batch_graniterapids",
-            "--finalize-only",
-        ),
-    ],
-)
-def test_slurm_dispatch(script, args, partition, expected):
-    bash = shutil.which("bash")
-    if os.name == "nt":
-        candidate = Path(shutil.which("git")).parents[1] / "bin/bash.exe"
-        if candidate.exists():
-            bash = str(candidate)
-    path = "scripts/slurm/" + script + ".slurm"
-    subprocess.run([bash, "-n", path], check=True)
-    env = dict(
-        os.environ,
-        SLURM_CLUSTER_NAME="mindwell",
-        SLURM_JOB_PARTITION=partition,
-        SLURM_JOB_ID="10",
-        SLURM_ARRAY_TASK_ID="2",
-        SLURM_SUBMIT_DIR=".",
-        DECISIONSUBTEXT_OUTPUT_ROOT="/gpfs1/project/fixture/DecisionSubtext/output",
-        DECISIONSUBTEXT_PREVIEW="1",
-    )
+def test_research_needs_sofia_and_an_enabled_revision(monkeypatch):
+    from decisionsubtext import sofia
 
-    def invoke():
-        return subprocess.run(
-            [bash, path, *args], env=env, capture_output=True, text=True, timeout=15
-        )
+    monkeypatch.setenv("SLURM_CLUSTER_NAME", "other")
+    with pytest.raises(ValueError, match="Tier-1 Sofia"):
+        paths.output_root()
+    for stage in sofia.RESEARCH:
+        assert not sofia.enabled(stage)
 
-    preview = invoke()
-    assert preview.returncode == 0 and expected in preview.stdout, preview.stderr
-    env.pop("DECISIONSUBTEXT_PREVIEW")
-    assert invoke().returncode == 2
-    env.update(DECISIONSUBTEXT_PREVIEW="1", SLURM_JOB_PARTITION="unsupported")
-    assert invoke().returncode == 2
+
+def test_experiment0_checks_record_success_and_failure(tmp_path, monkeypatch):
+    from decisionsubtext import experiment0
+
+    monkeypatch.setattr(paths, "REPO_ROOT", tmp_path)
+    for name in (
+        "SLURM_CLUSTER_NAME",
+        "SLURM_JOB_ID",
+        "VSC_DATA",
+        "DECISIONSUBTEXT_SOFIA_PROJECT",
+        paths.OUTPUT_ROOT_ENV,
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(experiment0, "run_identity", lambda *args: {"commit": "fixture"})
+    assert experiment0.latest_local_check()["status"] == "pending"
+    codes = iter([0, 7])
+
+    def invoke(args, *, cwd, check):
+        assert args[1:] == ["-B", "-m", "src.utils.dev", "check"]
+        assert cwd == tmp_path and not check
+        return subprocess.CompletedProcess(args, next(codes))
+
+    monkeypatch.setattr(experiment0.subprocess, "run", invoke)
+    assert experiment0.main(["local"]) == 0
+    assert experiment0.latest_local_check()["status"] == "passed"
+    assert experiment0.main(["local"]) == 7
+    assert experiment0.latest_local_check()["status"] == "failed"
+    assert len(list(paths.manifests_dir("experiment0", "local").glob("*.json"))) == 2
+    monkeypatch.setenv("SLURM_CLUSTER_NAME", "sofia")
+    with pytest.raises(RuntimeError, match="workstation"):
+        experiment0.main(["local"])
+
+
+def test_each_experiment_owns_its_sofia_stages(capsys):
+    from decisionsubtext import experiment0, sofia
+
+    experiment0.main(["sofia", "plan"])
+    stages = json.loads(capsys.readouterr().out)["stages"]
+    shown = experiment0.site_plan().set_index("stage")
+    assert set(shown.index) == set(stages) == set(sofia.tasks())
+    for stage in sofia.TEST_STAGES:
+        assert stages[stage]["experiments"] == ["experiment0"] and stages[stage]["enabled"]
+    assert stages["trace"]["experiments"] == ["experiment1"] and not stages["trace"]["enabled"]
+    assert stages["adapt"]["experiments"] == ["experiment2"] and not stages["adapt"]["enabled"]
 
 
 def test_fold_identity_uses_outer_training_labels_only():
@@ -249,7 +262,7 @@ def test_cpu_finalize_checks_three_fits_and_never_trains(tmp_path, monkeypatch):
 def test_public_comparison_rejects_bad_folds():
     from types import SimpleNamespace
 
-    from decisionsubtext.leaderboard import _folds
+    from decisionsubtext.strands.leaderboard import _folds
 
     rows = [
         dict(
@@ -371,13 +384,13 @@ def test_launcher_requires_current_lock(tmp_path):
 def test_offline_export_publisher_and_fold_rejections(tmp_path, monkeypatch):
     import export_fixture as fixture
 
-    from decisionsubtext import export, panel
+    from decisionsubtext.strands import export, panel
 
     monkeypatch.setenv(paths.OUTPUT_ROOT_ENV, str(tmp_path))
     study = "experiment1"
     with pytest.raises(RuntimeError, match="fold store"):
         export.build(study)
-    records = fixture.folds(fixture.c1_arms()[:4])
+    records = fixture.folds(fixture.experiment1_arms()[:4])
     for key, bad in [
         ("split_id", "other"),
         ("checkpoint_id", "different"),
@@ -413,7 +426,7 @@ def test_offline_export_publisher_and_fold_rejections(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="headline panel"):
         export.build(study)
     assert not export.export_path(study).exists()
-    records = fixture.folds(fixture.c1_arms())
+    records = fixture.folds(fixture.experiment1_arms())
     evidence = fixture.extraction()
     evidence.loc[17] = evidence.iloc[0].to_dict() | {
         "dataset_id": fixture.DATASETS[-1][0],

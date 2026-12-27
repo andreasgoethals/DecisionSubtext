@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -18,9 +19,10 @@ import pytest
 from decisionlift.core.utils.serialization import digest
 from decisionlift.datasets import multabench
 
-from decisionsubtext import adaptation, benchmark, export, hidden_states, paths, sofia, transfer
+from decisionsubtext import benchmark, paths, sofia, transfer
 from decisionsubtext import sofia_inputs as inputs
 from decisionsubtext import sofia_site as site
+from decisionsubtext.strands import adaptation, export, hidden_states
 
 PROJECT = "/sofia/projects/Example-Grant/DecisionSubtext"
 ARGS = dict(
@@ -33,6 +35,19 @@ ARGS = dict(
 )
 
 
+def attempt(run, stage, index):
+    plan = sofia.tasks()
+    return dict(
+        schema="decisionsubtext.sofia.execution.v3",
+        cluster="sofia",
+        run_id=run,
+        stage=stage,
+        index=index,
+        plan_sha256=digest(plan),
+        task=plan[stage][index or 0],
+    )
+
+
 def environment(partition):
     gpu = partition == site.GPU
     return dict(
@@ -42,59 +57,61 @@ def environment(partition):
         DECISIONSUBTEXT_SOFIA_ACCOUNT=ARGS["account"],
         SLURM_JOB_ID="457",
         SLURM_JOB_NUM_NODES="1",
-        SLURM_CPUS_PER_TASK="24" if gpu else "4",
+        SLURM_CPUS_PER_TASK="24" if gpu else "16",
         SLURM_GPUS_ON_NODE="1" if gpu else "0",
     )
 
 
-def test_sofia_arrays_match_every_fold_and_cell():
+def test_sofia_plan_and_blocked_research(monkeypatch):
     plan = sofia.tasks()
-    assert len(plan["hidden-pilot"]) == 3 and len(plan["training-pilot"]) == 9
-    assert len(plan["extract"]) == 18 and len(plan["finalize"]) == 270
-    assert len({tuple(row.values()) for row in plan["finalize"]}) == 270
-    for part, stage in enumerate(sofia.PARTS):
-        assert plan[stage] == [dict(row, part=part) for row in plan["finalize"]]
-        assert sofia.describe(stage, 0, plan)["planned_argv"][-3:] == [
-            "--part",
-            str(part),
-            "--execute",
-        ]
-    assert sofia.describe("finalize", 269, plan)["planned_argv"][-2:] == [
-        "--finalize-only",
-        "--execute",
-    ]
-    assert sofia.describe("export", 1, plan)["planned_argv"][-2:] == ["--study", "experiment2"]
-    for index in (-1, 270):
+    assert {k: len(v) for k, v in plan.items() if len(v) > 1} == {
+        "gate": 10,
+        "controlled": 15,
+        "trace": 450,
+        "adapt": 360,
+        "windows": 90,
+        "export": 3,
+    }
+    assert sofia.describe("adapt", 0)["task"] == plan["adapt"][0]
+    for index in (-1, 360, "0"):
         with pytest.raises(ValueError):
-            sofia.describe("part1", index, plan)
-    fit = sofia.command("part0", **ARGS)
-    assert "command" not in fit and fit["resources"]["array"] == "0-269%2"
-    final = sofia.command("finalize", **ARGS, dependencies=["1", "2", "3"])
-    assert final["resources"]["dependency"] == "aftercorr:1:2:3"
-    assert final["resources"]["partition"] == site.CPU and "gpus_per_node" not in final["resources"]
-    for bad in ([], ["1", "2"], ["1", "2", "1"], ["1", "2", "3;mindwell"]):
+            sofia.describe("adapt", index)
+    for stage in sofia.RESEARCH:
+        blocked = sofia.command(stage, **ARGS)
+        assert "command" not in blocked and blocked["resources"]["partition"] == site.GPU
+        with pytest.raises(RuntimeError, match="disabled"):
+            sofia.execute(stage)
+    monkeypatch.setattr(sofia, "enabled", lambda stage: True)
+    ready = sofia.command("trace", **ARGS, only=[7, 3, 3], dependencies=["12"])
+    assert ready["resources"]["array"] == "3,7%2"
+    assert ready["resources"]["dependency"] == "afterok:12"
+    assert sofia.command("trace", **ARGS)["resources"]["array"] == "0-449%2"
+    for bad in (dict(only=[450]), dict(dependencies=["1", "1"]), dict(dependencies=["1;x"])):
         with pytest.raises(ValueError):
-            sofia.command("finalize", **ARGS, dependencies=bad)
-    assert {r["device"] for r in adaptation.training_plan()} == {"h200"}
-    assert not any(r["execution_enabled"] for r in adaptation.training_plan())
+            sofia.command("trace", **ARGS, **bad)
 
 
-@pytest.mark.parametrize("stage", sofia.OPERATIONS)
-def test_sofia_command_and_bash_preview(stage):
-    gpu = stage == "h200-check"
-    partition = site.GPU if gpu else site.CPU
-    sha = digest(inputs.source_plan()) if stage == sofia.PREPARE else "a" * 64
-    extra = {"sha256": sha} if stage in sofia.INPUT_ACTIONS else {}
+@pytest.mark.parametrize("stage", [s for s in sofia.tasks()])
+def test_sofia_command_and_bash_preview(stage, monkeypatch):
+    monkeypatch.setattr(sofia, "enabled", lambda stage: True)
+    partition = sofia.partition(stage)
+    gpu, array = partition == site.GPU, len(sofia.tasks()[stage]) > 1
+    sha = "a" * 64
+    if stage in (sofia.PREPARE, sofia.MODELS):
+        sha = sofia.approval(stage)
+    extra = {"sha256": sha} if stage in sofia.APPROVED else {}
     line = sofia.command(stage, **ARGS, **extra)["command"]
     assert "--partition=" + partition in line and "--account=site_account" in line
     assert "--open-mode=append" in line and "--export=NONE" in line
-    assert "runs/run-1/logs/" in line and "--clusters" not in line and "--mem" not in line
+    assert "scheduler/run-1/" in line and "--clusters" not in line and "--mem" not in line
     assert ("--gpus-per-node=1" in line) == gpu and ("--ntasks-per-gpu=1" in line) == gpu
-    assert f"--cpus-per-task={site.CPUS[partition]}" in line
+    assert ("--array=" in line) == array and f"--cpus-per-task={site.CPUS[partition]}" in line
     folder = paths.REPO_ROOT / "scripts/slurm/sofia"
     bash = shutil.which("bash")
     if os.name == "nt":
-        bash = str(Path(shutil.which("git")).parents[1] / "bin/bash.exe")
+        # Git's own bash, whichever of its folders put `git` on the path. Never the WSL launcher.
+        roots = Path(shutil.which("git")).parents
+        bash = str(next(r / "bin/bash.exe" for r in roots if (r / "bin/bash.exe").is_file()))
     for path in folder.glob("*"):
         assert b"\r" not in path.read_bytes()
         assert all(
@@ -106,34 +123,28 @@ def test_sofia_command_and_bash_preview(stage):
         os.environ, **environment(partition), SLURM_SUBMIT_DIR=".", DECISIONSUBTEXT_PREVIEW="1"
     )
     env.pop("SLURM_ARRAY_TASK_ID", None)
-    script = folder / ("h200.slurm" if gpu else "cpu.slurm")
+    if array:
+        env["SLURM_ARRAY_TASK_ID"] = "0"
+    # The script receives exactly what the rendered line passes.
+    words = shlex.split(line)
+    script = next(i for i, w in enumerate(words) if w.endswith(".slurm"))
 
-    def invoke():
+    def invoke(**change):
         return subprocess.run(
-            [
-                bash,
-                str(script),
-                PROJECT,
-                ARGS["run"],
-                ARGS["python"],
-                ARGS["account"],
-                *([stage, sha] if extra else []),
-            ],
+            [bash, *words[script:]],
             cwd=paths.REPO_ROOT,
-            env=env,
+            env={k: v for k, v in {**env, **change}.items() if v is not None},
             capture_output=True,
             text=True,
             timeout=15,
         )
 
     result = invoke()
-    assert result.returncode == 0 and "decisionsubtext.sofia probe " + stage in result.stdout, (
-        result.stderr
-    )
-    env["SLURM_JOB_ACCOUNT"] = "other"
-    assert invoke().returncode == 2
-    env.update(environment(partition), SLURM_CLUSTER_NAME="mindwell")
-    assert invoke().returncode == 2
+    assert result.returncode == 0, result.stderr
+    assert "decisionsubtext.experiment0 sofia run " + stage in result.stdout
+    assert invoke(SLURM_ARRAY_TASK_ID=None if array else "0").returncode == 2
+    assert invoke(SLURM_JOB_ACCOUNT="other").returncode == 2
+    assert invoke(SLURM_CLUSTER_NAME="mindwell").returncode == 2
 
 
 def test_sofia_rejects_mismatched_paths_allocations_and_old_timings(monkeypatch):
@@ -154,8 +165,8 @@ def test_sofia_rejects_mismatched_paths_allocations_and_old_timings(monkeypatch)
     for key in (*env, "SLURM_NTASKS"):
         with pytest.raises(RuntimeError):
             site.allocation(site.GPU, env | {key: "invalid"})
-    with pytest.raises(ValueError, match="Only preflight checks"):
-        sofia.preflight("part0")
+    with pytest.raises(ValueError, match="Unknown"):
+        sofia.execute("part0")
     monkeypatch.setenv("SLURM_CLUSTER_NAME", "sofia")
     monkeypatch.setenv(paths.OUTPUT_ROOT_ENV, "/gpfs1/project/fixture/DecisionSubtext/output")
     monkeypatch.delenv(site.PROJECT_ENV, raising=False)
@@ -173,10 +184,37 @@ def test_sofia_rejects_mismatched_paths_allocations_and_old_timings(monkeypatch)
         )
 
 
-def test_sofia_probes_without_an_accelerator():
-    assert sofia.cpu_probe() == {"synthetic_rows": 15, "crossfit_parts": 3}
-    result = sofia.pointer_step("cpu")
-    assert result["gradient_norm"] > 0 and result["options"] == 30
+def test_synthetic_checks_without_an_accelerator(tmp_path):
+    from decisionsubtext import gates
+
+    assert gates.site_storage(tmp_path / "check")["bundle_files"] == 2
+    result = gates.synthetic_gpu("cpu")
+    assert result["tensors_with_gradient"] > 50 and result["padding_gap"] < 0.05
+
+
+def test_switch_requires_a_boolean_and_progress_includes_unstarted_tasks(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        sofia, "load_config", lambda name: {"scientific_execution_enabled": "false"}
+    )
+    assert not sofia.enabled("adapt")
+    monkeypatch.setattr(site, "run_root", lambda: tmp_path)
+    (tmp_path / "execution").mkdir()
+    for i, status in enumerate(["passed", "failed"]):
+        (tmp_path / f"execution/{i}.json").write_text(
+            json.dumps({**attempt(tmp_path.name, "gate", i), "status": status})
+        )
+    for key, value in (
+        ("plan_sha256", "0" * 64),
+        ("task", {}),
+        ("run_id", "other"),
+        ("cluster", "other"),
+    ):
+        (tmp_path / f"execution/{key}.json").write_text(
+            json.dumps({**attempt(tmp_path.name, "gate", 2), "status": "passed", key: value})
+        )
+    state = sofia.progress()["gate"]
+    assert state["passed"] == 1 and state["unfinished"] == list(range(1, 10))
+    assert state["not_started"] == list(range(2, 10))
 
 
 def test_cpu_preflight_receipt_and_frozen_source(monkeypatch, tmp_path):
@@ -203,40 +241,47 @@ def test_cpu_preflight_receipt_and_frozen_source(monkeypatch, tmp_path):
     def checked(cmd, **kwargs):
         if cmd[:2] == ["git", "submodule"]:
             return " " + "a" * 40 + " vsc-library\n " + "b" * 40 + " dm-library\n"
+        if cmd[:2] == ["git", "ls-tree"]:
+            return (
+                "160000 commit "
+                + "a" * 40
+                + "\tvsc-library\n160000 commit "
+                + "b" * 40
+                + "\tdm-library\n"
+            )
         if cmd[:2] == ["git", "remote"]:
             return "https://github.com/andreasgoethals/DecisionSubtext.git"
         return original(cmd, **kwargs)
 
     monkeypatch.setattr(sofia.subprocess, "check_output", checked)
-    result = sofia.preflight("cpu-check")
+    result = sofia.execute("cpu-check")
+    assert result["experiment"] == "experiment0"
+    assert result["index"] is None and result["bundle_files"] == 2
     assert result["synthetic"] and result["library"] == "a" * 40
+    assert result["committed_submodules"] == result["submodules"]
     assert result["decisionlift"] == benchmark.REVISION and result["run_id"] == "probe"
     assert result["partition"] == site.CPU and not result["gpus"]
     assert result["status"] == "passed"
     receipt = tmp_path / "execution/cpu-check-457-0.json"
     assert json.loads(receipt.read_bytes()) == result
     with pytest.raises(FileExistsError):
-        sofia.preflight("cpu-check")
+        sofia.execute("cpu-check")
     monkeypatch.setenv("SLURM_JOB_ID", "458")
     monkeypatch.setenv("DECISIONSUBTEXT_INPUT_SHA256", "a" * 64)
     monkeypatch.setattr(site, "run_root", lambda: tmp_path)
     monkeypatch.setenv("DECISIONLIFT_STAGING_ROOT", str(tmp_path / "inputs"))
-    monkeypatch.setattr(
-        sofia.sofia_model, "_configuration", lambda *a: pytest.fail("missing inputs")
-    )
     with pytest.raises(FileNotFoundError):
-        sofia.preflight("prepare-strands")
-    failure = json.loads((tmp_path / "execution/prepare-strands-458-0.json").read_bytes())
+        sofia.execute("input-check")
+    failure = json.loads((tmp_path / "execution/input-check-458-0.json").read_bytes())
     assert failure["status"] == "failed" and failure["error_type"] == "FileNotFoundError"
-    assert not (tmp_path / "model").exists()
     monkeypatch.setenv("SLURM_JOB_ID", "459")
     monkeypatch.setattr(sofia, "run_identity", lambda *args: {"dirty": False, "commit": "c" * 40})
     with pytest.raises(RuntimeError, match="selected study commit"):
-        sofia.preflight("cpu-check")
+        sofia.execute("cpu-check")
     monkeypatch.setenv("SLURM_JOB_ID", "460")
     monkeypatch.setattr(sofia, "run_identity", lambda *args: {"dirty": True, "commit": "b" * 40})
     with pytest.raises(RuntimeError, match="clean frozen"):
-        sofia.preflight("cpu-check")
+        sofia.execute("cpu-check")
 
 
 def test_sofia_scientific_work_cannot_bypass_input_gates(tmp_path, monkeypatch):
@@ -264,11 +309,11 @@ def test_seal_excludes_writers_and_prevents_reopening(tmp_path, monkeypatch):
         with pytest.raises(TimeoutError):
             transfer.seal("G", "L", "R", "interrupted", closed=True)
         with pytest.raises(TimeoutError):
-            sofia.preflight("cpu-check")
+            sofia.execute("cpu-check")
     assert not (tmp_path / transfer.MANIFEST).exists()
     transfer.seal("G", "L", "R", "interrupted", closed=True)
     with pytest.raises(ValueError, match="already sealed"):
-        sofia.preflight("cpu-check")
+        sofia.execute("cpu-check")
     assert not (tmp_path / "execution").exists()
 
 
@@ -361,10 +406,10 @@ def test_missing_upstream_source_blocks_preparation_and_preserves_receipt(tmp_pa
 
     monkeypatch.setattr(multabench.urllib.request, "urlopen", offline)
     monkeypatch.setattr(
-        sofia, "_run", lambda stage, info: inputs.prepare(info, digest(inputs.source_plan()))
+        sofia, "_run", lambda stage, index, info: inputs.prepare(info, digest(inputs.source_plan()))
     )
     with pytest.raises(ConnectionError, match="unavailable"):
-        sofia.preflight(sofia.PREPARE)
+        sofia.execute(sofia.PREPARE)
     assert not (run / "inputs/preparation.json").exists()
     assert not (run / "inputs/DecisionLift/data/decision_inputs").exists()
     monkeypatch.setattr(transfer, "_root", lambda *a, **kw: run)
@@ -390,10 +435,10 @@ def test_sofia_requires_exact_git_installations(monkeypatch):
         ),
     }
     monkeypatch.setattr(benchmark, "distribution", pins.__getitem__)
-    assert benchmark.sofia_dependencies()["decisionlift"] == benchmark.REVISION
+    assert benchmark.sofia_dependencies() == {"decisionlift": benchmark.REVISION}
     pins["strands-decider"] = package(benchmark.STRANDS_REPO, "f" * 40)
     with pytest.raises(RuntimeError, match="Strands"):
-        benchmark.sofia_dependencies()
+        benchmark.sofia_dependencies(strands=True)
     pins["decisionlift"] = package("file:///gpfs1/project", benchmark.REVISION)
     with pytest.raises(RuntimeError, match="DecisionLift"):
         benchmark.sofia_dependencies()
@@ -406,10 +451,7 @@ def test_source_plan_no_download(monkeypatch):
     plan = inputs.source_plan()
     assert len(plan["entries"]) == len(plan["b1"]) == 18
     assert set(plan["b1"]).isdisjoint(benchmark.EXCLUDED)
-    assert (
-        plan["folds"] == 5
-        and plan["strands"]["runtime_revision"] == benchmark.strands_identity()["runtime_revision"]
-    )
+    assert plan["folds"] == 5 and "strands" not in plan
     with pytest.raises(ValueError, match="digest"):
         sofia.command(sofia.PREPARE, **ARGS, sha256="0" * 64)
     with pytest.raises(ValueError, match="SHA-256"):
@@ -421,9 +463,9 @@ def test_original_model_sources_and_hash_failures(tmp_path, monkeypatch):
     from decisionlift.features import weights
     from decisionlift.features.extraction import checkpoints
 
-    from decisionsubtext import sofia_model
+    from decisionsubtext.strands import sofia_model
 
-    plan = inputs.source_plan()
+    plan = sofia_model.source_plan()
     pins = plan["strands"]
     root = tmp_path / "DecisionLift"
     monkeypatch.setenv("DECISIONLIFT_STAGING_ROOT", str(root))
@@ -468,10 +510,68 @@ def test_original_model_sources_and_hash_failures(tmp_path, monkeypatch):
 def test_token_audit_requires_pinned_study_config():
     from decisionlift.core.utils import paths as lift_paths
 
-    from decisionsubtext import sofia_model
+    from decisionsubtext.strands import sofia_model
 
     with pytest.raises(lift_paths.StudyConfigurationMissing):
-        sofia_model._layout(inputs.source_plan())
+        sofia_model._layout(sofia_model.source_plan())
+
+
+def test_array_tasks_run_together_and_exclude_the_seal(tmp_path, monkeypatch):
+    root = tmp_path / "run"
+    root.mkdir()
+    monkeypatch.setattr(transfer, "_root", lambda *a, **kw: root)
+    (root / "log").touch()
+    with site.task_lock(root, "trace-0"), site.task_lock(root, "trace-1"):
+        with pytest.raises(TimeoutError), site.task_lock(root, "trace-1"):
+            pass
+        with pytest.raises(TimeoutError):
+            transfer.seal("G", "L", "R", "complete", closed=True)
+    # A preempted attempt does not block a complete return once the task has passed.
+    (root / "execution").mkdir()
+    base = attempt("R", "trace", 0)
+
+    def receipt(name, status):
+        (root / "execution" / name).write_text(json.dumps({**base, "status": status}))
+
+    receipt("trace-0-1-0.json", "running")
+    with pytest.raises(ValueError, match="interrupted"):
+        transfer.seal("G", "L", "R", "complete", closed=True)
+    correct = base["plan_sha256"]
+    base["plan_sha256"] = "0" * 64
+    receipt("trace-0-2-0.json", "passed")
+    with pytest.raises(ValueError, match="Mismatched execution"):
+        transfer.seal("G", "L", "R", "complete", closed=True)
+    base["plan_sha256"] = correct
+    original = base["task"]
+    base["task"] = {}
+    receipt("trace-0-2-0.json", "passed")
+    with pytest.raises(ValueError, match="Mismatched execution"):
+        transfer.seal("G", "L", "R", "complete", closed=True)
+    base["task"] = original
+    receipt("trace-0-2-0.json", "passed")
+    assert transfer.seal("G", "L", "R", "complete", closed=True)["count"] == 3
+
+
+def test_checkpoint_is_an_independent_verified_generation(tmp_path, monkeypatch):
+    root = tmp_path / "run"
+    (root / "execution").mkdir(parents=True)
+    body = {**attempt("run", "gate", 0), "status": "passed"}
+    (root / "execution/gate.json").write_text(json.dumps(body))
+    (root / ".log").write_text("before")
+    monkeypatch.setattr(transfer, "_root", lambda grant, group, run, **kw: tmp_path / run)
+    args = ("G", "L", "run", "step1")
+    with site.task_lock(root, "gate-0"), pytest.raises(TimeoutError):
+        transfer.checkpoint(*args, closed=True)
+    with pytest.raises(ValueError):
+        transfer.checkpoint(*args, closed=False)
+    receipt = transfer.checkpoint(*args, closed=True)
+    assert not (root / transfer.MANIFEST).exists()
+    (root / ".log").write_text("after")
+    assert (tmp_path / "step1/.log").read_text() == "before"
+    info = transfer.verify("G", "L", "step1", receipt["manifest_sha256"], str(uuid4()), "SUCCEEDED")
+    assert info["origin"] == "run" and info["count"] == 2 and not info["recovery_verified"]
+    with pytest.raises(FileExistsError):
+        transfer.checkpoint(*args, closed=True)
 
 
 def test_transfer_rejects_missing_and_extra_files(tmp_path, monkeypatch):
@@ -602,7 +702,7 @@ def test_build_and_verify_independent_inputs(tmp_path, monkeypatch):
         inputs.check_inputs(info, "0" * 64)
     report = inputs.check_inputs(info, sha)
     assert report["datasets"] == 1 and report["logical_sha256"] == built["logical_sha256"]
-    assert report["vector_payload_gb"] == (5 * len(hidden_states.BLOCK) + 2 * 2) * 2048 * 2 / 1e9
+    assert report["joint_inputs"] == 2
     assert len(requests) == 1
     with pytest.raises(ValueError, match="public B1"):
         monkeypatch.setitem(plan["b1"][name], "split_id", "f" * 64)
@@ -621,3 +721,73 @@ def test_build_and_verify_independent_inputs(tmp_path, monkeypatch):
     (folder / "foreign.sqlite3").touch()
     with pytest.raises(ValueError, match="exactly"):
         inputs.references(folder, plan)
+
+
+def test_slurm_requeue_cannot_change_sealed_logs(tmp_path, monkeypatch):
+    root = tmp_path / "runs/run"
+    root.mkdir(parents=True)
+    logs = tmp_path / "scheduler/run"
+    logs.mkdir(parents=True)
+    output = logs / "job.log"
+    output.write_bytes(b"first")
+    monkeypatch.setattr(transfer, "_root", lambda grant, group, run, **kw: root.parent / run)
+    transfer.checkpoint("G", "L", "run", "phase1", closed=True)
+    output.write_bytes(b"retry")
+    info = transfer.seal("G", "L", "run", "complete", closed=True)
+    output.write_bytes(b"late")
+    assert [p.read_bytes() for p in (root.parent / "phase1").rglob("job.log")] == [b"first"]
+    assert sorted(p.read_bytes() for p in root.rglob("job.log")) == [b"first", b"retry"]
+    assert transfer.verify("G", "L", "run", info["manifest_sha256"], str(uuid4()), "SUCCEEDED")[
+        "files_verified"
+    ]
+
+
+def test_staged_gitlink_cannot_replace_the_committed_pin(monkeypatch):
+    def checked(cmd, **kwargs):
+        if cmd[1] == "remote":
+            return "https://github.com/andreasgoethals/DecisionSubtext"
+        if cmd[1] == "submodule":
+            return " " + "a" * 40 + " vsc-library\n " + "b" * 40 + " dm-library"
+        assert cmd[1:3] == ["ls-tree", "HEAD"]
+        return (
+            "160000 commit " + "c" * 40 + " vsc-library\n160000 commit " + "b" * 40 + " dm-library"
+        )
+
+    monkeypatch.setattr(sofia.subprocess, "check_output", checked)
+    with pytest.raises(RuntimeError, match="committed pins"):
+        sofia._checkout()
+
+
+def test_sofia_cache_routing_around_module_load(tmp_path):
+    """Use only the cache functions with a simulated site module and no scheduler."""
+    bash = shutil.which("bash")
+    if os.name == "nt":
+        roots = Path(shutil.which("git")).parents
+        bash = str(next(r / "bin/bash.exe" for r in roots if (r / "bin/bash.exe").is_file()))
+    script = (paths.REPO_ROOT / "scripts/slurm/sofia/run.sh").read_text()
+    setup = script[script.index("job_scratch()") : script.index("if [[ $queue == h200 ]]")]
+    probe = (
+        """
+set -euo pipefail
+umask 077
+fail() { exit 2; }
+export SLURM_JOB_ID=42 HOME="$PWD/home" project="$PWD/study"
+mkdir -p "$HOME" "$project/envs/check/bin" "$PWD/local"
+python="$project/envs/check/bin/python"
+echo fixture > "$project/envs/check/sofia.modules"
+export VSC_SCRATCH_NODE="$HOME" VSC_SCRATCH="$PWD/local" TMPDIR="$project"
+module() {
+    [[ $CUDA_CACHE_PATH == "$scratch/cuda" && -d $TORCH_EXTENSIONS_DIR ]]
+    export CUDA_CACHE_PATH="$HOME" PIP_CACHE_DIR="$HOME" HF_HOME="$HOME"
+    called=yes
+}
+"""
+        + setup
+        + """
+[[ $called == yes && $scratch == "$PWD/local/"* && $CUDA_CACHE_PATH == "$scratch/cuda" ]]
+[[ $PIP_CACHE_DIR == "$scratch/pip" && $HF_HOME == "$scratch/hf" ]]
+[[ -d $TORCHINDUCTOR_CACHE_DIR && -d $TRITON_CACHE_DIR ]]
+"""
+    )
+    subprocess.run([bash, "-c", probe], cwd=tmp_path, check=True, timeout=15)
+    assert not list((tmp_path / "local").iterdir())

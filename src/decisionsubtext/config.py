@@ -25,12 +25,12 @@ from decisionsubtext import paths
 CONFIG_DIR = paths.REPO_ROOT / "config"
 
 
-def config_path(name: str) -> Path:
-    return CONFIG_DIR / f"{paths.experiment(name)}.yaml"
+def config_path(name: str, folder: str = "") -> Path:
+    return CONFIG_DIR / folder / f"{paths.experiment(name)}.yaml"
 
 
-def _raw(name: str) -> dict:
-    with config_path(name).open(encoding="utf-8") as handle:
+def _raw(name: str, folder: str = "") -> dict:
+    with config_path(name, folder).open(encoding="utf-8") as handle:
         body = yaml.safe_load(handle)
     if not isinstance(body, dict):
         raise ValueError(f"Configuration {name} must be a mapping")
@@ -48,7 +48,7 @@ def _merge(parent: dict, child: dict) -> dict:
     return result
 
 
-def load_config(name: str, *, _seen: tuple[str, ...] = ()) -> dict:
+def load_config(name: str, *, folder: str = "", _seen: tuple[str, ...] = ()) -> dict:
     """A DecisionSubtext experiment configuration, with ``extends`` resolved and ``version`` removed.
 
     The integer ``version`` is run identity, not configuration content, so configuration
@@ -56,14 +56,14 @@ def load_config(name: str, *, _seen: tuple[str, ...] = ()) -> dict:
     """
     if name in _seen:
         raise ValueError("Cyclic configuration inheritance")
-    child = _raw(name)
+    child = _raw(name, folder)
     if isinstance(child.get("version"), int) and not isinstance(child["version"], bool):
         child.pop("version")
     parent = child.pop("extends", None)
     if parent is None:
         return child
     if parent in paths.EXPERIMENTS:
-        base = load_config(parent, _seen=(*_seen, name))
+        base = load_config(parent, folder=folder, _seen=(*_seen, name))
     elif parent == "B1":
         from decisionsubtext.benchmark import protocol
 
@@ -73,17 +73,24 @@ def load_config(name: str, *, _seen: tuple[str, ...] = ()) -> dict:
     return _merge(base, child)
 
 
-def config_version(name: str) -> int:
+def config_version(name: str, folder: str = "") -> int:
     """The integer ``version:`` declared by an experiment's own file (never inherited)."""
-    value = _raw(name).get("version")
+    value = _raw(name, folder).get("version")
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
         raise ValueError(f"Config {name} declares no integer version")
     return value
 
 
-def versions(*names: str) -> dict[str, int]:
+def versions(*names: str, folder: str = "") -> dict[str, int]:
     """``{experiment: declared version}``."""
-    return {name: config_version(name) for name in dict.fromkeys(names)}
+    return {name: config_version(name, folder) for name in dict.fromkeys(names)}
+
+
+def study_versions(*names: str) -> dict[str, int]:
+    """Versions of the shared cohort and of the named experiments."""
+    with (CONFIG_DIR / "cohort.yaml").open(encoding="utf-8") as stream:
+        shared = yaml.safe_load(stream)["version"]
+    return {"cohort": shared, **versions(*names)}
 
 
 def _git(*args):
@@ -111,10 +118,10 @@ def git_state() -> tuple[str | None, bool | None]:
     return commit, None if status is None else bool(status)
 
 
-def run_identity(*names: str) -> dict:
+def run_identity(*names: str, folder: str = "") -> dict:
     """Record versions and Git state. Publication also requires a clean exporter commit."""
     commit, dirty = git_state()
-    return {"versions": versions(*names), "commit": commit, "dirty": dirty}
+    return {"versions": versions(*names, folder=folder), "commit": commit, "dirty": dirty}
 
 
 def provenance() -> dict:

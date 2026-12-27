@@ -8,7 +8,7 @@ DecisionSubtext experiments, so this module provides the two output-side counter
     <output root>/figures/<experiment>/NN_<name>.pdf    one PDF per figure
     <output root>/figures/<experiment>/_figures.json    ordered captions
     <output root>/CAPTIONS.md                   every experiment's captions
-    <output root>/<experiment>/results/notebook/_report.txt   the complete printed report
+    <output root>/<experiment>/results/notebook/_stdout.txt   the complete printed report
 """
 
 from __future__ import annotations
@@ -102,7 +102,7 @@ class FigureSaver:
         if not self.entries:
             return f"{self.experiment}: no figures saved."
         lines = [
-            f"{self.experiment}: {len(self.entries)} figures -> {paths.figures_dir(self.experiment)}"
+            f"{self.experiment}: {len(self.entries)} figures in output/figures/{self.experiment}"
         ]
         for e in self.entries:
             lines.append(f"  {e['index']:02d}  {e['name']}\n      {e['caption']}")
@@ -112,11 +112,12 @@ class FigureSaver:
 def write_captions() -> Path:
     """Rebuild `CAPTIONS.md` from every experiment's saved manifest."""
     lines = ["# Figure captions", ""]
-    for experiment in paths.EXPERIMENTS:
+    for experiment in sorted(paths.EXPERIMENTS):
         manifest = paths.figures_dir(experiment) / MANIFEST
-        if not manifest.is_file():
-            continue
         lines += [f"## {experiment}", ""]
+        if not manifest.is_file():
+            lines += ["_No figures produced._", ""]
+            continue
         for entry in json.loads(manifest.read_text(encoding="utf-8")):
             lines += [f"**{entry['stem']}** {entry['caption']}", ""]
     target = paths.output_root() / paths.CAPTIONS
@@ -139,7 +140,7 @@ def finish_report(experiment: str, summary: str = "") -> str:
     if stage:
         target = Path(stage) / target.relative_to(paths.output_root())
     target.parent.mkdir(parents=True, exist_ok=True)
-    atomic_text(target, text)
+    atomic_text(target, text + "\n")
     if not stage and any(
         (paths.figures_dir(name) / MANIFEST).exists() for name in paths.EXPERIMENTS
     ):

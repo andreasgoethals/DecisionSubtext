@@ -1,0 +1,31 @@
+cff-version: 1.2.0
+message: Please cite this repository if you use its code, its design or its exported tables.
+type: software
+title: "DecisionSubtext: when a decision reaches the readout, and what labels change"
+abstract: >-
+  Code for a study of ten released decision models, five of them on one shared backbone. It measures
+  at which depth an answer becomes readable, at which depth the readout's states carry it, what the published
+  readout leaves unused, and which part of the network has to change when labels arrive.
+authors:
+  - given-names: Andreas
+    family-names: Goethals
+version: 0.2.0
+license: MIT
+repository-code: https://github.com/andreasgoethals/DecisionSubtext
+keywords:
+  - decision models
+  - mechanistic interpretability
+  - activation patching
+  - linear probing
+  - fine-tuning
+  - LoRA
+  - DecisionLift
+  - tabular data
+references:
+  - type: software
+    title: DecisionLift
+    authors:
+      - given-names: Andreas
+        family-names: Goethals
+    repository-code: https://github.com/andreasgoethals/DecisionLift
+    notes: Supplies dataset definitions, question and input preparation, and outer folds.

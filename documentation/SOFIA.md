@@ -1,66 +1,88 @@
-# DecisionSubtext on Tier-1 Sofia
+# Running on Tier-1 Sofia
 
-**Leuven is authoritative. Sofia is temporary compute space.** Keep the complete
-project in Leuven, including code, configurations, inputs, weights, checkpoints,
-receipts and results. The only inter-site route is **Sofia → Leuven via Globus**.
-Never send files from Leuven to Sofia, even indirectly. No mirroring, reverse
-sync or deletion. Preserve DecisionLift and historical Group C assets.
-
-Follow the [pinned site guide](../vsc-library/guides/SOFIA.md) and
+**Leuven holds the complete project. Sofia only computes.** Code reaches Sofia through Git, data
+and models from their original sources. Results travel one way, **Sofia → Leuven via Globus**.
+Never send files from Leuven to Sofia, and never mirror or delete in either direction. Follow the
+[site guide](../vsc-library/guides/SOFIA.md) and
 [storage rules](../vsc-library/guides/STORAGE.md#leuven-and-sofia).
-All site commands below require separate approval. This project can render two
-synthetic checks, independent CPU preparation and read-only input verification.
-No research submissions are enabled. Keep notebooks local.
 
-## Inspect the plan locally
+Nothing in this repository submits a job. Commands print the `sbatch` line for a person to review.
+**No step below has been run on Sofia yet.**
 
-From the checkout after the [local setup](../README.md#local-setup), run
+## Where results are kept
+
+Jobs write to native storage on Sofia. Closed runs go to **GPFS project storage on Mindwell** in
+Leuven, at `/gpfs1/project/GROUP/DecisionSubtext/runs/RUN/`. We chose it over Lustre because:
+
+- The Globus route to that collection is the one this project's transfer code checks.
+- Results are many small receipts and tables beside a few large files. GPFS project storage has
+  far more room for file objects, and Lustre is tuned for large streaming files.
+- It is project storage, not scratch, and DecisionLift's data is already there.
+
+The 17 model snapshots take about 145 GB on Sofia. They are part of the run and return with it,
+so check free space and licence terms on both sides first. Each full checkpoint needs another
+copy, including weights, on both sites. Block the run if this is infeasible.
+
+## Stages
+
+Inspect the plan offline.
 
 ```sh
-python -B -m src.utils.dev run --extra dev python -m decisionsubtext.sofia plan
-python -B -m src.utils.dev run --extra dev python -m decisionsubtext.sofia sources
-python -B -m src.utils.dev run --extra dev python -m decisionsubtext.sofia task part1 42
-python -B -m src.utils.dev run --extra dev python -m decisionsubtext.sofia task finalize 42
+python -B -m src.utils.dev run --extra dev python -m decisionsubtext.experiment0 sofia plan
+python -B -m src.utils.dev run --extra dev python -m decisionsubtext.experiment0 sofia task trace 42
 ```
 
-The plan prints a digest, counts, resources and executable status. Task inspection
-shows the intended arguments for one array index. It never invokes a producer or
-scheduler. Retain the plan digest with the Git commit, lock digest, submodule pin and
-study versions. Array positions only have meaning within that frozen plan.
+| Stage | Tasks | Node | Purpose |
+|---|---:|---|---|
+| cpu-check | 1 | CPU | Storage: atomic writes, locks and checksums |
+| h200-check | 1 | H200 | Accelerator, compiled kernels and a training step of a random network |
+| prepare-inputs | 1 | CPU, network | Original datasets and the 18 question databases |
+| input-check | 1 | CPU | Recheck them offline |
+| prepare-models | 1 | CPU, network | Ten models and seven parents at pinned commits |
+| plan-rows | 1 | CPU | Sample rows and tokenize them under every layout |
+| gate | 10 | H200 | Experiment 0: 18 checks for one model |
+| controlled | 15 | H200 | Experiment 1: controlled pairs for ten models and five parents |
+| trace | 450 | H200 | Experiment 1: one model, dataset and replicate |
+| adapt | 360 | H200 | Experiment 2: 1,035 adapters of the whole network |
+| windows | 90 | H200 | Experiment 2: 840 adapters of four layers, only if the hand-offs differ |
+| export | 3 | CPU | One verified ZIP of tables per experiment |
 
-| Stage | Tasks | Intended allocation and purpose |
-|---|---:|---|
-| cpu-check | 1 | Four zen5_dense cores. Check three-way held-out assembly and test averaging on synthetic scores. |
-| h200-check | 1 | One zen4_h200 GPU. Check the installed Strands pointer head on random vectors for 30 options with a loss, backward pass and optimizer update. |
-| prepare-inputs | 1 | Connected CPU. Acquire the original datasets and build the 18 databases. |
-| input-check | 1 | CPU. Recheck the local build and estimate raw vector bytes. |
-| prepare-strands | 1 | Connected CPU. Verify the publisher snapshots and audit every prepared prompt. |
-| hidden-pilot | 3 | One H200 per dataset. Qualify the six vectors and pointer readout. |
-| training-pilot | 9 | One H200 per task family and update recipe. |
-| wine-stress | 1 | Check the longest selected Wine prompts before scaling. |
-| extract | 18 | One H200 task per dataset. Reuse each store across learners and outer folds. |
-| part0, part1, part2 | 270 each | One H200 per fit, grouped by dataset, fold and update recipe. |
-| finalize | 270 | CPU verification and assembly of the corresponding three completed fits. |
-| export | 2 | CPU collection after a compatible DecisionLift scoring interface and complete paired folds are available. |
+CPU stages use 16 `zen5_dense` cores, which also gives them about 30 GB of memory. H200 stages use one `zen4_h200` GPU and its 24 cores.
 
-The last seven rows describe future work. The custom predictor execution between
-feature creation and export remains pending. The resource plan alone cannot make
-a publication-ready benchmark.
+`controlled`, `trace`, `adapt` and `windows` are **blocked** in
+[config/experiment0.yaml](../config/experiment0.yaml). After the gates pass, the owner reviews
+the receipts and sets `scientific_execution_enabled: true` in a new commit. Use that commit for
+the research jobs of the same run. The code compares both commits and accepts no other change to
+source, configuration, scripts or dependencies. It also checks that all ten gates passed.
+
+### Compute
+
+The ten-model cost is **unmeasured**. `python -m decisionsubtext.budget`
+multiplies the plan by assumed H200 speeds. GPU hours:
+
+| | Fast | Expected | Slow |
+|---|---:|---:|---:|
+| Five models with the shared architecture | 333 | 676 | 1,564 |
+| of which Rev | 162 | 326 | 769 |
+| Five models on other backbones | 106 | 217 | 502 |
+| **All ten** | **439** | **893** | **2,065** |
+
+Group estimates and totals are rounded independently. Prompt lengths were measured on real
+rows with a stand-in tokenizer. Of the expected 893 hours,
+`adapt` takes 506, `windows` 295, `trace` 84 and `controlled` 8. Without windows about 598 remain. Rev is expensive because it reads the prompt once per option.
+Rev's cache allowance uses four bytes per residual element. This reduces the number of
+datasets where lower layers can be reused. Gates, queues and repeats are excluded.
+
+The gate then measures reading and training speed per model, and the experiment 0 notebook prints
+a token-based forecast. Median prompt lengths and window-cache reuse can underestimate cost.
+Budget separately for loading, fitting, queues and retries. Confirm the walltime, array limit and
+spend with the owner before research.
 
 ## Build on Sofia from Git
 
-Confirm Tier-1 membership, account, exact grant directory spelling, expiry,
-partition limits, network permissions, native paths and the actual cluster name.
-Record both sites' locations, quotas in bytes and objects, available balance and
-end date privately. Confirm source licences and permission to process and return
-the entire run, including failed attempts. Budget for node-local downloads,
-SQLite construction, temporary project scratch, transfer and recovery. Stop before
-setup if any condition is unresolved.
-
-Use the same approved published revision and submodule pins independently on
-both sites. On an authorized Sofia setup allocation use fresh paths. Check every
-submodule status for a leading space and matching commit. The separate Git clone
-supplies DecisionLift study configuration without using any existing worktree.
+Confirm the membership, account, grant directory, expiry, partition limits, network permission,
+quotas and balance first, and record them privately. Check that dataset and model licences allow
+this use. Stop if any of these is open.
 
 ~~~bash
 set -euo pipefail
@@ -69,53 +91,64 @@ PROJECT="/sofia/projects/${GRANT:?}/DecisionSubtext"
 RUN=${RUN_ID:?}
 ENV="$PROJECT/envs/${ENV_ID:?}"
 LIFT=bab467ae84fbc51033425ca00b367aea6c50b3b4
-STRANDS=b9fc83626bcca822d00f822d6c2e151b8d244ee9
-mkdir -p "$PROJECT"/{code,sources,envs,runs}
+mkdir -p "$PROJECT"/{code,sources,envs,runs,scheduler}
 git clone --no-checkout https://github.com/andreasgoethals/DecisionSubtext.git "$PROJECT/code/${STUDY_SHA:?}"
 cd "$PROJECT/code/$STUDY_SHA"
 git checkout --detach "$STUDY_SHA"
-test "$(git rev-parse HEAD)" = "$STUDY_SHA"
-git submodule update --init --recursive
+git submodule update --init -- vsc-library dm-library
 git ls-tree HEAD -- vsc-library dm-library
-git submodule status --recursive
+git submodule status -- vsc-library dm-library
 test -z "$(git status --porcelain)"
 git clone --no-checkout --filter=blob:none https://github.com/andreasgoethals/DecisionLift.git "$PROJECT/sources/DecisionLift"
 git -C "$PROJECT/sources/DecisionLift" cat-file -e "$LIFT^{commit}"
 mkdir "$PROJECT/runs/$RUN"
-mkdir "$PROJECT/runs/$RUN"/{logs,output}
+mkdir "$PROJECT/runs/$RUN/output" "$PROJECT/scheduler/$RUN"
 ~~~
 
-Give each run a unique ID and one writer. Reuse only verified clean sources.
-Use the full approved SHA as the checkout directory name. The worker verifies
-the checkout path, clean commit, Git origin, submodules and installed Git pins.
-Build a separate CPython 3.12 environment per architecture with the approved
-toolchain and a Sofia-only package cache. Skip the two workstation archive
-installs, retain locked transitive dependencies and install those same revisions
-directly through Git. Keep the editable study checkout at its original path.
-Do not resync this environment with workstation defaults.
+Use these setup commands only for a fresh checkout. For an existing checkout, inspect
+`git status --short -- vsc-library dm-library` and preserve pending changes before aligning
+either library. Workers compare both checked-out revisions with the committed gitlinks
+and record both in execution receipts.
+
+The checkout folder must be named after the full commit. Workers check the path, a clean tree,
+the origin, the submodules and the installed DecisionLift commit. Give each run a new ID.
+Use the same commit for preparation, row planning and all ten gates. Research and exports
+check the qualifying commit against preparation and the active checkout. Only the execution
+switch and prose may change across qualification. The run, plan and task must match for
+progress and retries. Return mismatched attempts as interrupted.
+
+An interrupted model download remains under a unique `models/interrupted-*` directory.
+The next attempt starts that snapshot in an empty directory. Allow space for both.
+A retry verifies completed snapshots and row plans. It can reuse byte-identical published
+receipts, Parquet tables and worker exports. Preserve conflicting evidence and investigate
+before continuing. Test atomic hard-link publication on the project filesystem in experiment 0.
 
 ~~~bash
 test ! -e "$ENV"
 export UV_CACHE_DIR="$PROJECT/uv-cache" UV_PROJECT_ENVIRONMENT="$ENV"
-uv sync --locked --python 3.12 --extra dev --no-install-package decisionlift --no-install-package strands-decider
+uv sync --compile-bytecode --locked --python 3.12 --extra training --no-install-package decisionlift
 PY="$ENV/bin/python"
-uv pip install --python "$PY" --no-deps "decisionlift @ git+https://github.com/andreasgoethals/DecisionLift.git@$LIFT" \
-  "strands-decider @ git+https://github.com/strands-labs/strands-decider.git@$STRANDS"
+uv pip install --compile-bytecode --python "$PY" --no-deps "decisionlift @ git+https://github.com/andreasgoethals/DecisionLift.git@$LIFT"
 uv pip check --python "$PY"
-"$PY" -IB -c 'from decisionsubtext.benchmark import sofia_dependencies; print(sofia_dependencies())'
-"$PY" -IB -m decisionsubtext.sofia sources
+"$PY" -IB -c 'import fla, torch; print(torch.__version__, torch.version.cuda)'
+"$PY" -IB -m decisionsubtext.experiment0 sofia sources
 ~~~
 
-Record Git origins, full hashes, installed versions, toolchain, lock digest and
-optional module names in the run log. Jobs read `$ENV/sofia.modules`, one
-reviewed module per line. Confirm PyTorch compatibility with the actual GPU
-and driver. Never reuse an environment, image, package cache or checkpoint
-from Leuven.
+The `training` extra includes the Gated DeltaNet kernels (`flash-linear-attention`). Without
+them Transformers falls back to a slow loop, so the gate refuses to pass. `h200-check` confirms
+that the installed PyTorch works with the site's driver. List needed site modules in
+`$ENV/sofia.modules`, one per line. Jobs never write bytecode, so `--compile-bytecode` saves every
+job from compiling its imports. Never reuse an environment or cache from Leuven.
+
+Each worker creates a private cache before loading modules and sets its paths again
+afterwards. Verify that Sofia supplies writable node scratch, native scratch or a
+job temporary directory outside home and project storage. The worker stops if none
+is usable. Keep downloaded snapshots and research outputs in the run tree. The
+temporary cache is discarded at exit.
 
 ## Prepare and compare the inputs independently
 
-The original probe only read existing databases. DecisionLift 0.1.3 supplies
-the loader and producers but omits study YAML from the installed package.
+DecisionLift 0.1.3 supplies the loader and producers, but its package omits the study YAML.
 [The Sofia configuration](../config/sofia.json) pins the catalogue, question
 design fields, row counts and five-fold split IDs from the
 [DecisionLift Git revision](https://github.com/andreasgoethals/DecisionLift/tree/bab467ae84fbc51033425ca00b367aea6c50b3b4).
@@ -123,9 +156,8 @@ Recheck `config/general/1_data_and_questions` and
 `results/decisionlift-v1/B1/strands` together on revision changes.
 
 1. Inspect `sources` offline. It lists the exact 18 MulTaBench Kaggle slugs
-   under `chico89`, version 1, each data.csv and metadata.json SHA-256, split
-   IDs, model revisions and the weight inventory digest. The public B1 records
-   cover 665,406 rows. Keep both exclusions and seed 20260929. Obtain approval
+   under `chico89`, version 1, each data.csv and metadata.json SHA-256, and
+   split IDs. The public B1 records cover 665,406 rows. Keep both exclusions and seed 20260929. Obtain approval
    for the exact source plan. The digest alone grants no permission.
 2. On connected CPU compute, `prepare-inputs` requires a fresh
    `runs/RUN/inputs`. DecisionLift downloads and verifies original sources and
@@ -139,93 +171,125 @@ Recheck `config/general/1_data_and_questions` and
 3. `input-check` binds that digest to the Sofia run, study, lock and source
    plan. It rereads raw files offline and checks B1 splits, bank membership,
    active recipes, payload hashes, ordered input numbers and every row link.
-   The vector estimate excludes models, overhead, training state and backups.
 4. On authorized Leuven compute, independently read a closed, consistent
    directory containing exactly the 18 originals with the pinned reader.
 
 ~~~bash
-"$LEUVEN_PY" -IB -m decisionsubtext.sofia reference "$CLOSED_REFERENCE_DIR"
+"$LEUVEN_PY" -IB -m decisionsubtext.experiment0 sofia reference "$CLOSED_REFERENCE_DIR"
 ~~~
 
-Compare the records in Leuven after returning the qualification run. Send no
+Compare the records in Leuven after returning the experiment 0 checkpoint below. Send no
 reference file to Sofia. Logical digests cover active recipes, ordered payloads
 and row maps including nulls. SQLite headers, build times and inactive versions
 may differ. The return separately requires exact file bytes. Resolve any
 discrepancy before scaling. Public split IDs alone cannot prove equivalence.
 
-## Prepare the model and token counts
+## Render, review, submit
 
-In a bare installation the tokenizer and audit fail with
-`StudyConfigurationMissing` for `extractors` and `feature_creation`, and phase 0
-has no registered output folder. `prepare-strands` rechecks the local build,
-exports only `config/` from the exact DecisionLift Git commit to a private
-node-local workspace and starts a fresh interpreter there. It obtains Strands
-and the separate Qwen base directly from pinned Hugging Face repositories,
-verifies files against DecisionLift's weight inventory and uses the installed
-Git publisher for the renderer. The original base revision was inferred
-from publisher provenance. Preserve that qualification.
-
-DecisionLift audits every prepared prompt. Any overflow blocks use. Never
-truncate prompts to pass. Retain `runs/RUN/model/DecisionLift` in full,
-including checkpoints, tokenizers, counts, reports, configuration and receipts.
-Check the completion receipt and exit status together. Ordinary exceptions
-preserve closed work where possible. Node loss can destroy unfinished local
-work. Return surviving evidence. Missing permissions, unavailable original
-sources, Git or network failures and hash mismatches block preparation.
-There is no import fallback.
-
-## Render and review the jobs
-
-Render on the site with the matching interpreter and account. The planner prints
-a JSON object. No command below calls Slurm.
+Take the two network plans and their digests from `sofia sources` and `sofia models`. Approve
+each plan separately before supplying its digest. A digest identifies the plan and grants no permission.
 
 ```bash
 args=(--project "$PROJECT" --run "$RUN" --account "${ACCOUNT:?}" --python "$PY")
-"$PY" -IB -m decisionsubtext.sofia render cpu-check "${args[@]}" --minutes 10
-"$PY" -IB -m decisionsubtext.sofia render h200-check "${args[@]}" --minutes 10
-"$PY" -IB -m decisionsubtext.sofia render prepare-inputs "${args[@]}" --minutes "${BUILD_MINUTES:?}" \
-  --sha256 "${APPROVED_SOURCE_PLAN_SHA256:?}"
-# After successful preparation, use the digest from this run's Sofia log.
-"$PY" -IB -m decisionsubtext.sofia render input-check "${args[@]}" --minutes "${CHECK_MINUTES:?}" \
-  --sha256 "${PREPARATION_SHA256:?}"
-"$PY" -IB -m decisionsubtext.sofia render prepare-strands "${args[@]}" --minutes "${MODEL_MINUTES:?}" \
-  --sha256 "${PREPARATION_SHA256:?}"
+render() { "$PY" -IB -m decisionsubtext.experiment0 sofia render "$@" "${args[@]}"; }
+render cpu-check --minutes 10
+render h200-check --minutes 10
+render prepare-inputs --minutes "${MINUTES:?}" --sha256 "${SOURCE_PLAN_SHA256:?}"
+render input-check --minutes "$MINUTES" --sha256 "${PREPARATION_SHA256:?}"
+render prepare-models --minutes "$MINUTES" --sha256 "${MODEL_PLAN_SHA256:?}"
+render plan-rows --minutes "$MINUTES" --sha256 "$PREPARATION_SHA256"
+render gate --minutes "$MINUTES" --concurrency 5
+render export --minutes 30 --only 0
 ```
 
-For each separately approved step, inspect the printed `command` before using it from the
-same checkout in the Sofia login shell. Do not evaluate program output automatically.
-Use only the rendered command. The raw Slurm scripts lack the per-run log path
-and account. Confirm append mode and a log destination inside the unsealed run.
-Never queue a job against a sealed run. Slurm opens its log before the worker starts.
-The scheduler must receive the real account, verified log directory and realistic
-time. Ten minutes is an initial probe request, not a measured runtime. The H200
-request follows Sofia's one-GPU ratio of 24 cores. No memory overrides, Leuven
-cluster selector or full environment export are used. The four CPU cores are an
-initial measurement choice. Confirm host memory and filesystem headroom before
-preparing or verifying inputs. Confirm network permission for both preparation jobs.
+`PREPARATION_SHA256` is printed in the log of `prepare-inputs`. Read the printed `command`, then
+run it from the same checkout in a login shell. `--after JOB...` waits for successful jobs, and
+`--only 3 7` repeats chosen array indices.
 
-Keep the job ID and inspect both accounting and the run log.
+### Return experiment 0 before enabling research
+
+Stop all writers and rule out queued or restarting work. On authorized Sofia compute, copy and seal
+a **separate generation** with a fresh ID. Keep scheduler logs for this operation outside both
+trees and outside the worker log directory. Slurm opens worker logs in
+`$PROJECT/scheduler/$RUN` before Python can check the seal. Each checkpoint and final seal
+copies closed logs into content-addressed folders under the run's `logs/` directory. Keep the
+external originals until verified recovery. Return any late scheduler messages in a separate
+closed generation. The command checks every copied file and preserves the original unsealed run. Never use a
+partial generation or reuse its ID after failure.
+
+```bash
+GENERATION="${RUN}-experiment0"
+"$PY" -IB -m decisionsubtext.transfer checkpoint "$GRANT" "$GROUP" "$RUN" "$GENERATION" --closed
+```
+
+Follow steps 2–5 under [Return the run to Leuven](#return-the-run-to-leuven) with `GENERATION`
+in place of `RUN` for preview, transfer, verification and recovery. Do not seal the working run
+at this point. Keep both Sofia copies through verified recovery. Verify all 18 input identities,
+gate evidence, tokenizer coverage (especially all 30 Wine options), telemetry and costs before
+requesting acceptance. H2O has prompt checks only for publisher parity. Confirm Nimble's
+reference code and all model licences on Sofia. Missing inputs or failed checks block research.
+
+Only after approval, obtain the switch-only commit through Git in its own checkout and build a
+new native environment pointing at that checkout. Repeat the setup with new `STUDY_SHA` and
+`ENV_ID`, skipping the existing DecisionLift clone and run-directory creation. Rebuild `args`
+with the new `PY`, retaining the original unsealed `RUN` and its verified local inputs.
+The gate configuration, scripts, study code, dependency lock and library pins must be unchanged.
+
+### Research arrays
+
+From that checkout, once authorized:
+
+```bash
+render controlled --minutes "$MINUTES" --concurrency 4
+render trace --minutes "$MINUTES" --concurrency "${GPUS:?}"
+render adapt --minutes "$MINUTES" --concurrency "$GPUS"
+render export --minutes 30 --only 1
+render windows --minutes "$MINUTES" --concurrency "$GPUS"
+render export --minutes 30 --only 2
+```
+
+All tasks of one array share a time limit, and Rev needs several times longer than the others. Split
+`adapt` and `windows` in two arrays, so the short tasks can start in gaps of the queue:
+
+```bash
+split() { "$PY" -IB -c 'import sys; from decisionsubtext import study
+print(*[i for i, t in enumerate(study.tasks()[sys.argv[1]]) if (t["model"] == "rev") == (sys.argv[2] == "rev")])' "$@"; }
+render adapt --minutes "${LONG:?}" --concurrency "$GPUS" --only $(split adapt rev)
+render adapt --minutes "$MINUTES" --concurrency "$GPUS" --only $(split adapt others)
+```
+
+Before the first array, check what the site guide does not document: the largest array
+(`scontrol show config | grep -i MaxArraySize`), the time limit (`scontrol show partition zen4_h200`)
+and the project quota, also in number of files.
+
+`trace` and `adapt` may run side by side. Submit `windows` only after every `trace` task. If the
+measured hand-offs span less than four layers or cannot distinguish window boundaries, its tasks pass without training,
+and the export of experiment 2 is complete without them and records the reason.
+
+## Watch and repeat
+
+`sofia progress` lists finished and unfinished tasks of the current run. It needs the same site
+variables as a job. Unfinished includes indices with no receipt, also listed under `not_started`. Check Slurm before retrying.
 
 ```bash
 squeue -j "$JOB"
-scontrol show job "$JOB"
-sacct -j "$JOB" --format=JobID,JobName,State,Elapsed,AllocCPUS,AllocTRES,MaxRSS,ExitCode
+sacct -D -j "$JOB" --format=JobID,JobName,Submit,Start,End,State,Elapsed,AllocTRES,MaxRSS,ExitCode
 ```
 
-Require successful completion, a matching receipt and expected measurements.
-After allocation checks, each Python attempt writes a separate receipt in
-`runs/RUN/execution/` named by stage, Slurm job ID and restart count.
-Preserve scheduler logs even when failure occurs before Python starts. A failed
-source check stops downstream work. Only the synthetic probes and `prepare-inputs`
-can run without prepared databases. Neither probe authorizes scientific execution.
-Investigate pending, failed or interrupted jobs before requesting any retry.
-A synthetic step establishes neither full-model memory fit nor scientific acceptance.
+Check all submissions under a requeued job ID, including their times and exit codes.
+A checkpoint exit of 85 does not satisfy `afterok`. Account for all allocations and
+reconcile scheduler logs even when startup fails before Python runs.
 
-## Return and verify every generation
+Every attempt reaching the Python worker writes a receipt in `runs/RUN/execution/`, also when it fails. A task publishes its
+tables at once, in one checksummed ZIP, when it is complete. Repeating it verifies and reuses a finished bundle and
+recomputes an unfinished one from the start. Training arms are stored one by one, so a repeated
+`adapt` task continues with the first missing arm. Find the cause of a failure before repeating.
+
+## Return the run to Leuven
 
 Prove a small end-to-end return and restore before scaling. Return failed
 and interrupted runs too. During long runs periodically publish each complete
-checkpoint generation under its own immutable ID. Include hidden states,
+checkpoint generation under its own immutable ID using the same `checkpoint` command. Include hidden states,
 adapters, model and optimizer checkpoints, restart and random state,
 predictions, evaluations, manifests, telemetry, scheduler logs, execution
 receipts and all other artifacts. Reconcile expected outputs and failures
@@ -234,12 +298,12 @@ against actual files. Hashing cannot detect an artifact never written.
 1. Stop all writers and rule out queued or restarting jobs. Confirm closure
    through accounting and file checks. Python workers and the sealing command use
    the same exclusive lock outside the run. Verify it across nodes before scaling.
-   Never remove lock files. Failed or incomplete execution receipts require an
-   interrupted return. Preserve the evidence even when a run cannot resume.
+   Never remove lock files. An attempted task with no successful attempt requires an
+   interrupted return. Earlier failed attempts stay in the returned evidence. Preserve the evidence even when a run cannot resume.
    Never transfer live databases or open logs. Seal on Sofia compute with
    scheduler logs outside the closed tree. Use `--state interrupted` for
-   quiescent failure evidence and `--state checkpoint` for closed restart
-   generations. Preserve any seal and never reopen the run for writing.
+   quiescent failure evidence. Sealing with `--state checkpoint` also closes that
+   directory permanently. Use `checkpoint` above to keep working on the original. Preserve any seal and never reopen the run for writing.
 2. Record the printed digest independently. `SOFIA-RETURN.json` travels
    inside the run and covers every other file. Preserve the seal receipt and
    subsequent operations logs separately and include them in a closed return.
@@ -270,44 +334,12 @@ against actual files. Hashing cannot detect an artifact never written.
    separate and inspect the original task before retrying. File verification
    leaves recovery pending. Restore from Leuven, reopen stores, reproduce input
    identities, test checkpoint reload and optimizer continuation where applicable,
-   and validate coverage and provenance. Record the outcome and independent
+   and validate coverage and provenance. For a checkpoint copy, restore into a fresh isolated
+   directory named for the manifest's original `origin` run so input identities remain valid.
+   Verify saved LoRA predictions using the [reload procedure](README.md#files). The current
+   restart unit is a completed arm. Never claim optimizer continuation from an inference
+   snapshot. Record the outcome and independent
    backup in Leuven. Finish before grant expiry. Retain all Sofia originals
    through verified recovery. Cleanup requires separate authorization and a
    consumer check. Restart only from complete verified state already available
    independently on Sofia. Otherwise stop.
-
-## Scaling after qualification
-
-Use a measured H200 pilot per task family and recipe. The sizing helper rejects
-old-site timings and estimates part and full-fold walltime separately. Start with
-one concurrent worker per array and raise the cap only within the awarded budget.
-Three independent arrays at concurrency N can consume up to 3N GPUs. Do not
-multiply fits by the seven predictors. Reuse the sealed features on matching folds.
-
-For a proposed finalizer, inspect the resource description with three distinct
-array job IDs from the same plan.
-
-```bash
-"$PY" -IB -m decisionsubtext.sofia render finalize "${args[@]}" --minutes "${CPU_MINUTES:?}" \
-  --concurrency 1 --after "$PART0_ID" "$PART1_ID" "$PART2_ID"
-```
-
-Slurm's [aftercorr dependency](https://slurm.schedmd.com/sbatch.html#OPT_dependency)
-lets CPU index i start when all three corresponding GPU indices succeed. Verify
-support and job IDs on the site. Independently validate the three file hashes,
-split, checkpoint, recipe and row assignments. Preserve completed parts on retry.
-A failed dependency needs review even if an earlier job was later requeued.
-
-The existing Mindwell launchers use a different architecture and storage contract.
-Hidden-state and training pilots are disabled. Reuse the B1 joint baseline and
-experiment1 vectors only after independently establishing their source and exact
-identities on Sofia. Block the comparison when they are unavailable. The Leuven
-archives stay in place. CPU finalization and export are also disabled on Sofia.
-Sofia still needs a sealed full-model image, reviewed mounts, a checkpoint restore
-test, real qualification evidence and a compatible DecisionLift custom-arm scorer.
-The generic Slurm backend has no sealed H200 adapter. A production runner must
-bind the regenerated databases and separate model and audit paths, rebuild the
-publisher's offline base-model lookup, persist trainable and optimizer state
-at restartable boundaries and prove restoration before enabling any fits.
-Research entry points stay blocked. A passing synthetic probe or preparation
-job cannot establish scientific acceptance.

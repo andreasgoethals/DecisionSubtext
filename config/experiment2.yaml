@@ -1,83 +1,56 @@
-# experiment2 (formerly Group C, C2; owner-approved 20 November 2026): learning from labels, a 2 x 2 design.
-# Replaces the earlier calibration / head / LoRA / full-backbone plan. Strands only, JOINT
-# question only, probability features only. Empty text stays missing (no request), as in B1.
-research_question: Does training Strands on the dataset's labels improve its decision features?
-status: design_approved_requires_sofia_h200_pilot
-extends: B1
+# experiment2: when labels arrive, which part of the model has to change?
 phase: experiment2
-version: 2  # Require input-overlap counts and pre-update validation evidence on each fit.
-name: strands_adaptation
-enabled: false
-gate_acceptance: null
-pilot_enabled: false  # Pending independent Sofia inputs, Leuven recovery and H200 qualification.
-training_enabled: false
-pilot_acceptance: null  # reviewed c2_adaptation_pilot evidence for the applicable task and cell
-provider: strands
-model: StrandsAgents/strands-decider-2B-qwen3.5-v1-2610
-question: joint
-# The released B1 joint baseline and experiment1 cache must be reproducible on Sofia.
-# Never substitute a historical Leuven store. Block the comparison if either is missing.
-cells:
-  zero_shot: {torso: released, head: released, run: reuse_b1_strands_joint}
-  head_only: {torso: frozen, head: trained, run: cached_experiment1_vectors}
-  lora_only: {torso: lora_trained, head: frozen_released, run: h200}
-  lora_head: {torso: lora_trained, head: trained, run: h200}
-trained_cells: [head_only, lora_only, lora_head]
-# Targets: the true class; regression -> nine equal-frequency bins of the optimizer rows,
-# mapped lowest-first to Strands' nine ordered levels (-4 ... +4 evidence).
-regression_bins: 9
-# Each part targets one H200. A corresponding zen5_dense CPU task assembles all three.
-# Cross-fitting inside every outer training fold: unstratified, label-independent parts.
-crossfit:
-  parts: 3
-  seed: 20261120
-  assignment: sha256_of_seed_dataset_split_fold_row_then_rank
-  test_rows: mean_of_the_three_fits
-early_stopping:
-  validation_fraction: 0.10
-  validation_cap: 1000
-  max_epochs: 3
-  criterion: validation_loss_per_epoch_keep_best
-  patience_epochs: 0
-binary_threshold_policy: fixed_0_5
-# Strands' own published recipe, every value with its source line in the pinned read-only
-# snapshot dm-library/repositories/StrandsDecider.txt (configs/v1/strands-decider-2B-qwen3.5-v1-2610.yaml,
-# training/train.py, training/data/collate.py, src/strands_decider/modeling.py).
-recipe:
-  lora_r: {value: 16, source: 6213, note: per soup member; the released soup is continued as published}
-  lora_alpha: {value: 32, source: 6214, note: alpha / r = 2 is kept by the soup}
-  lora_targets:
-    value: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj, in_proj_qkv, in_proj_z,
-            in_proj_a, in_proj_b, out_proj]
-    source: 6217
-  lora_dropout: {value: 0.05, source: 29864}
-  lr: {value: 0.0001, source: 6224, applies_to: lora}
-  head_lr: {value: 0.001, source: 6225, applies_to: head}
-  weight_decay: {value: 0.01, source: 6226, applies_to: head matrices; LoRA group 0.0 (52454)}
-  adam_betas: {value: [0.9, 0.95], source: 52242}
-  warmup_ratio: {value: 0.03, source: 6227}
-  schedule: {value: linear_warmup_then_cosine_to_zero, source: 52516, lr_floor_source: 52248}
-  max_grad_norm: {value: 1.0, source: 6228}
-  micro_batch_size: {value: 8, source: 6222}
-  grad_accum: {value: 4, source: 6223}
-  head_dropout: {value: 0.05, source: 6209}
-  shuffle_options: {value: true, source: 6231, note: choice/noul permuted; score reversed with p 0.5}
-  reverse_score_prob: {value: 0.5, source: 6235}
-  ordinal_smoothing: {value: 0.1, source: 6234, applies_to: score}
-  gradient_checkpointing: {value: false, source: 6229}
-  bf16_autocast: {value: false, source: 52184}
-  cudnn_sdp: {value: false, source: 52673}
-  temperature: {value: 1.0, source: 52401, note: init_from resets fitted temperatures}
-  seed: {value: 0, source: 6238}
-  # The seeded random row order keeps partial microbatches. Length grouping is excluded.
-  # Not used (outside the approved design): the KL anchor to v19 (6204) and the teacher file.
-# qualification: Strands v1 training pilots for experiment2.
-pilot:
-  dataset: smallest_selected_dataset_per_task_type
-  fold: 0
-  # Two epochs exercise validation-based checkpoint selection in every cross-fit part.
-  epochs: 2
-  train_rows: 256
-  test_rows: 64
-  seed: 20261120
-  cell: lora_head
+version: 8
+seed: 20260929
+# Windows and controls run on the five models that share a backbone (see `groups` in cohort.yaml).
+# Every arm starts at the calibrated released model and may stay there. {budget: {arm: replicates}}
+arms:
+  2048:
+    lora: [0, 1]
+    lora_readout: [0]
+  256: {lora: [0, 1], lora_readout: [0]}
+# One adapter per four layers. This stage starts only after every trace of the shared backbone, and
+# only if their median hand-offs differ by at least one window. Otherwise H2 is reported as not
+# testable and no window is trained. The rule was fixed before any result and never reads a gain.
+windows: {budget: 2048, count: 8, replicates: [0]}
+# The same adapter on the untuned parent: what did decision training buy once labels arrive?
+twins: {budget: 2048, arm: lora, replicates: [0]}
+# On one dataset per question type: other seeds, and permuted training labels that must gain nothing.
+# The second seed of every window measures the noise that the window profile sits on.
+controls:
+  budget: 2048
+  replicate: 0
+  arms: [lora-seed1, lora-seed2, lora-shuffled, window0-seed1, window1-seed1, window2-seed1,
+         window3-seed1, window4-seed1, window5-seed1, window6-seed1, window7-seed1]
+  datasets: [BIN_TEXT_JIGSAW_TOXICITY, MUL_TEXT_PRODUCT_SENTIMENT, REG_TEXT_BOOK_PRICE]
+training:
+  rank: 16
+  alpha: 32
+  dropout: 0.05
+  rates: [1.0e-4, 3.0e-4]   # one short trial each, chosen on `select`, then training from scratch
+  trial_epochs: 1
+  epochs: 3
+  min_steps: 96
+  head_lr: 1.0e-3
+  weight_decay: 0.01
+  batch: 8
+  warmup: 0.05
+  evaluations: 8
+  # Rev pays one pass per option. Arms on the whole network score up to nine, windows four.
+  isolated_options: {network: 9, window: 4}
+  train_tokens: 16384       # padded tokens per backward pass, never a cut
+  read_tokens: 65536
+  # Speed and memory only. Recompute layers in the backward pass when a batch would need more than
+  # `plain_gib` without it. Keep states below a window in main memory up to `stored_gib`.
+  checkpointing: true
+  plain_gib: 60
+  stored_gib: 90
+# experiment1's measurements on the adapted network, and its answers on two other datasets
+after_training: {budget: 2048, arm: lora, pairs: 32, elsewhere: 2, elsewhere_rows: 200}
+keep_adapters: {budget: 2048, arm: lora, replicate: 0}
+smallest_effect: 0.01       # skill. Smaller mean differences are reported as negligible.
+hypotheses:
+  # H1 is the only confirmatory test. It pairs over 18 datasets after averaging over models.
+  H1: {name: adapted network over best frozen readout, budget: 2048, role: confirmatory}
+  # Windows exist for the five models on one backbone only, so H2 is tested by exchanging hand-offs between them.
+  H2: {name: extra drop in gain at the own hand-off, budget: 2048, role: exploratory}

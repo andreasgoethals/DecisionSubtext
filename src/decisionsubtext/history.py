@@ -1,4 +1,4 @@
-"""Freeze a historical Group C tree without promoting it to a current experiment.
+"""Freeze an archived result tree without promoting it to a current experiment.
 
 The version directory is published once. Every path and byte, including each notebook's
 original name, is represented exactly once. Never open an active database for conversion.
@@ -15,14 +15,14 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 MAPPING = {
-    "C0": "qualification",
+    "C0": "experiment0",
     "C1": "experiment1",
     "C2": "experiment2",
     "C_synthesis": "synthesis",
 }
 PACK = "group-c.zip"
 INDEX = "inventory.json"
-SCHEMA = "decisionsubtext.history.v1"
+SCHEMA = "decisionsubtext.history.v2"
 
 
 def plain(path):
@@ -72,7 +72,14 @@ def verify(source, version):
     plain(version)
     rows = inventory(source)
     index = json.loads((version / INDEX).read_bytes())
-    if index != {"schema": SCHEMA, "historical_only": MAPPING, "files": rows}:
+    # Frozen v1 indexes record the original names. Verify without rewriting them.
+    schema = index.get("schema")
+    mapping = MAPPING
+    if schema == "decisionsubtext.history.v1":
+        mapping = {**MAPPING, "C0": "qualification"}
+    elif schema != SCHEMA:
+        raise ValueError("Unknown historical inventory schema")
+    if index != {"schema": schema, "historical_only": mapping, "files": rows}:
         raise ValueError("Changed source or inventory")
     expected = {destination(row["path"]) for row in rows} | {INDEX, PACK}
     if {r["path"] for r in inventory(version)} != expected:

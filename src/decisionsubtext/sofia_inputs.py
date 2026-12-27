@@ -25,7 +25,7 @@ from decisionlift.features.stores.inputs import (
     prepare_dataset_inputs,
 )
 
-from decisionsubtext import benchmark, hidden_states, paths
+from decisionsubtext import benchmark, paths
 from decisionsubtext import sofia_site as site
 
 POLICY = paths.REPO_ROOT / "config/sofia.json"
@@ -34,8 +34,6 @@ SCHEMA = "decisionsubtext.sofia.preparation.v1"
 
 def source_plan():
     """Inspect authenticated code and pinned metadata only. Never fetch any input here."""
-    from decisionlift.features.weights import weight_inventory
-
     policy = json.loads(POLICY.read_bytes())
     entries = sorted(benchmark.selected_datasets(), key=lambda e: e["id"])
     if (
@@ -60,19 +58,16 @@ def source_plan():
         site.component(e["directory"])
         site.component(e["slug"])
         site.component(e["id"])
-    weights = weight_inventory("strands")
     return {
         **policy,
         "entries": entries,
         "source": "kaggle/chico89",
         "seed": benchmark.SEED,
         "folds": benchmark.FOLDS,
-        "strands": weights["pins"],
-        "checkpoint_sha256": weights["checkpoint_sha256"],
     }
 
 
-def _location(root):
+def location(root):
     data = root / "DecisionLift/data"
     if (
         root.resolve() != root
@@ -92,7 +87,7 @@ def _location(root):
     return data
 
 
-def _load(entry, ref, *, download):
+def load(entry, ref, *, download):
     dataset = registry.load_dataset(entry, allow_download=download)
     src = dataset.source
     if (
@@ -112,11 +107,11 @@ def _local_databases(root, scratch):
     """Use one node-local SQLite writer and preserve its closed files even on failure."""
     key = "DECISIONLIFT_STAGING_ROOT"
     work = Path(tempfile.mkdtemp(prefix="questions-", dir=scratch))
-    destination = _location(root) / "decision_inputs"
+    destination = location(root) / "decision_inputs"
     destination.mkdir()
     os.environ[key] = str(work)
     try:
-        yield _location(work) / "decision_inputs"
+        yield location(work) / "decision_inputs"
     finally:
         os.environ[key] = str(root)
         for file in sorted((work / "DecisionLift/data/decision_inputs").glob("*")):
@@ -203,7 +198,7 @@ def references(folder, plan):
 
 
 def _receipt(root, plan, info):
-    data = _location(root)
+    data = location(root)
     folder = data / "decision_inputs"
     if any(p.resolve() != p for p in (data, folder, data / "raw")):
         raise ValueError("Linked input path")
@@ -215,7 +210,7 @@ def _receipt(root, plan, info):
         if raw.resolve() != raw or any(p.is_symlink() for p in raw.iterdir()):
             raise ValueError("Linked raw source")
         # Reload offline through DecisionLift, which rehashes both raw members.
-        dataset = _load(e, plan["b1"][name], download=False)
+        dataset = load(e, plan["b1"][name], download=False)
         split = benchmark.shared_splits(dataset, seed=plan["seed"], folds=plan["folds"])
         if split["split_id"] != plan["b1"][name]["split_id"]:
             raise ValueError(f"{name} differs from the public B1 split")
@@ -244,7 +239,7 @@ def prepare(info, expected):
     if digest(plan) != expected:
         raise ValueError("Source plan was not approved for this build")
     root = site.run_root() / "inputs"
-    _location(root)
+    location(root)
     scratch = Path(os.environ["TMPDIR"])
     if (
         not scratch.is_absolute()
@@ -255,7 +250,7 @@ def prepare(info, expected):
     root.mkdir()
     metadata = []
     for e in plan["entries"]:
-        metadata.append(_load(e, plan["b1"][e["id"]], download=True).metadata)
+        metadata.append(load(e, plan["b1"][e["id"]], download=True).metadata)
     bank = build_question_bank(metadata, plan["design"])
     if any(plan["variant"] not in q["variants"] for q in bank["datasets"].values()):
         raise ValueError("Missing documented question")
@@ -266,7 +261,7 @@ def prepare(info, expected):
             local = os.environ["DECISIONLIFT_STAGING_ROOT"]
             try:
                 os.environ["DECISIONLIFT_STAGING_ROOT"] = str(root)
-                dataset = _load(e, plan["b1"][e["id"]], download=False)
+                dataset = load(e, plan["b1"][e["id"]], download=False)
             finally:
                 os.environ["DECISIONLIFT_STAGING_ROOT"] = local
             result = prepare_dataset_inputs(dataset, bank, variant=plan["variant"])
@@ -277,8 +272,9 @@ def prepare(info, expected):
             del dataset
     receipt = _receipt(root, plan, info)
     target = root / "preparation.json"
-    with target.open("xb") as stream:
-        stream.write(canonical_json({**receipt, "job_id": info["job_id"]}).encode())
+    from decisionsubtext.publication import publish_once
+
+    publish_once(target, canonical_json({**receipt, "job_id": info["job_id"]}).encode())
     return {
         "preparation_sha256": file_sha256(target),
         "logical_sha256": receipt["logical_sha256"],
@@ -289,7 +285,7 @@ def prepare(info, expected):
 def check_inputs(info, expected):
     site.require_worker(site.CPU)
     root = site.run_root() / "inputs"
-    _location(root)
+    location(root)
     path = root / "preparation.json"
     if path.resolve() != path or file_sha256(path) != expected:
         raise ValueError("Unrecognized local preparation digest")
@@ -304,15 +300,9 @@ def check_inputs(info, expected):
     if _receipt(root, source_plan(), info) != receipt:
         raise ValueError("Rebuilt inputs or provenance differ")
     records = receipt["datasets"]
-    vectors = sum(
-        d["unique_inputs"] * len(hidden_states.BLOCK)
-        + d["joint_inputs"] * hidden_states.option_count(name)
-        for name, d in records.items()
-    )
     return {
         "preparation_sha256": expected,
         "datasets": len(records),
         "logical_sha256": receipt["logical_sha256"],
-        "vector_payload_gb": vectors * 2048 * 2 / 1e9,
-        "research_execution": False,
+        "joint_inputs": sum(d["joint_inputs"] for d in records.values()),
     }

@@ -2,13 +2,15 @@
 
 import os
 import re
+from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePosixPath
 
 from decisionlift.core.utils.locking import file_lock
 
 GPU = "zen4_h200"
 CPU = "zen5_dense"
-CPUS = {GPU: 24, CPU: 4}
+# Sofia gives 1.9 GB per CPU core. Row planning holds a dataset, ten tokenizers and TF-IDF tables.
+CPUS = {GPU: 24, CPU: 16}
 PROJECT_ENV = "DECISIONSUBTEXT_SOFIA_PROJECT"
 RUN_ENV = "DECISIONSUBTEXT_RUN_ID"
 OUTPUT_ENV = "DECISIONSUBTEXT_OUTPUT_ROOT"
@@ -17,12 +19,10 @@ RETURN_MANIFEST = "SOFIA-RETURN.json"
 
 
 def pilot_site():
-    """Keep archived Mindwell measurements distinct from the Sofia qualification."""
+    """Require Sofia for new experiment0 pilot evidence."""
     if is_sofia():
         return PILOT_SITE.copy()
-    if os.getenv("SLURM_CLUSTER_NAME") == "mindwell":
-        return {"cluster": "mindwell", "partition": "gpu_b200", "device": "b200"}
-    raise RuntimeError("No recognized pilot site")
+    raise RuntimeError("Pilots require Tier-1 Sofia")
 
 
 def component(name: str) -> str:
@@ -46,7 +46,8 @@ def project_path(value: str) -> PurePosixPath:
 
 
 def is_sofia():
-    return os.getenv("SLURM_CLUSTER_NAME") == "sofia" or PROJECT_ENV in os.environ
+    cluster = os.getenv("SLURM_CLUSTER_NAME")
+    return cluster == "sofia" if cluster else PROJECT_ENV in os.environ
 
 
 def run_root():
@@ -65,12 +66,42 @@ def output_root():
     return root
 
 
-def writer_lock(root):
+def writer_lock(root, timeout=0):
     """Serialize Sofia writers and the final seal without changing the returned tree."""
     path = root.parent / ".locks" / (component(root.name) + ".lock")
     if path.resolve() != path or path.is_symlink():
         raise ValueError("Linked Sofia writer lock")
-    return file_lock(path, timeout=0)
+    return file_lock(path, timeout=timeout)
+
+
+def _task_locks(root):
+    return root.parent / ".locks" / f"{component(root.name)}.tasks"
+
+
+@contextmanager
+def task_lock(root, name, *, wait=300):
+    """Let array tasks write side by side, one process per task, and keep the seal out.
+
+    A task takes its own lock while it holds the run lock for a moment. The seal holds the run
+    lock throughout and needs every task lock, so neither can start during the other.
+    """
+    path = _task_locks(root) / (component(name) + ".lock")
+    if path.resolve() != path or path.is_symlink():
+        raise ValueError("Linked Sofia task lock")
+    with ExitStack() as held:
+        with writer_lock(root, wait):
+            held.enter_context(file_lock(path, timeout=0))
+        yield
+
+
+@contextmanager
+def quiet(root):
+    """Hold the run lock and every task lock. Fails while any writer is alive."""
+    with writer_lock(root), ExitStack() as held:
+        folder = _task_locks(root)
+        for path in sorted(folder.glob("*.lock")) if folder.is_dir() else []:
+            held.enter_context(file_lock(path, timeout=0))
+        yield
 
 
 def allocation(partition, env=None):

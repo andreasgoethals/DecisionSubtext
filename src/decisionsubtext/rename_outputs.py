@@ -1,16 +1,4 @@
-"""Rename output folders from the former Group C names to the DecisionSubtext names.
-
-The outputs moved here from DecisionLift keep their old layout (``C/C0``, ``C/C1``, ``C/C2``,
-``C/C_synthesis`` and ``figures/C/<same>``). This helper maps each to its experiment folder:
-
-    C/C0           -> qualification            figures/C/C0           -> figures/qualification
-    C/C1           -> experiment1              figures/C/C1           -> figures/experiment1
-    C/C2           -> experiment2              figures/C/C2           -> figures/experiment2
-    C/C_synthesis  -> synthesis                figures/C/C_synthesis  -> figures/synthesis
-
-Use this mapping on disposable staging trees only. Use decisionsubtext.history for
-the archive. Historical receipts must never become current qualification evidence.
-"""
+"""Map archived output names to experiment names on disposable staging copies only."""
 
 from __future__ import annotations
 
@@ -22,14 +10,9 @@ from decisionsubtext import history, paths
 
 #: Old folder (relative to the output root) -> new folder.
 MAPPING = {
-    "C/C0": "qualification",
-    "C/C1": "experiment1",
-    "C/C2": "experiment2",
-    "C/C_synthesis": "synthesis",
-    "figures/C/C0": "figures/qualification",
-    "figures/C/C1": "figures/experiment1",
-    "figures/C/C2": "figures/experiment2",
-    "figures/C/C_synthesis": "figures/synthesis",
+    f"{prefix}C/{old}": f"{prefix}{new}"
+    for prefix in ("", "figures/")
+    for old, new in history.MAPPING.items()
 }
 OLD_PARENTS = ("figures/C", "C")
 

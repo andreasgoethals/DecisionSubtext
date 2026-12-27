@@ -1,4 +1,4 @@
-"""The declared Group C comparison population, independent of changes to the paper roster."""
+"""The declared DecisionSubtext comparison population, independent of changes to the paper roster."""
 
 import json
 from importlib.metadata import distribution
@@ -9,7 +9,7 @@ from decisionlift.core.splits import shared_splits
 REVISION = "bab467ae84fbc51033425ca00b367aea6c50b3b4"
 LIFT_REPO = "https://github.com/andreasgoethals/DecisionLift"
 STRANDS_REPO = "https://github.com/strands-labs/strands-decider"
-# B1 protocol at Group C's recorded revision 05d2b1b6d73ae135df54496ab3e874ffe64ba9ce.
+# B1 protocol at the original benchmark revision 05d2b1b6d73ae135df54496ab3e874ffe64ba9ce.
 # These are plan inputs only. No current leaderboard scores are inferred from them.
 MAIN_MODELS = (
     "catboost",
@@ -46,8 +46,11 @@ def dependency_revision(*, git_only=False):
     return REVISION
 
 
-def sofia_dependencies():
+def sofia_dependencies(*, strands=False):
+    """Sofia installs DecisionLift from Git. Only the archived pilot also needs Strands."""
     lift = dependency_revision(git_only=True)
+    if not strands:
+        return {"decisionlift": lift}
     runtime = strands_identity()["runtime_revision"]
     if not _git_install(distribution("strands-decider"), STRANDS_REPO, runtime):
         raise RuntimeError("Sofia requires the pinned Strands Git installation")
@@ -66,7 +69,7 @@ def protocol():
 def selected_datasets():
     entries = registry.selected_entries(registry.load_catalog(), protocol())
     if len(entries) != 18 or len({e["id"] for e in entries}) != 18:
-        raise ValueError("DecisionLift registry differs from the Group C selection")
+        raise ValueError("DecisionLift registry differs from the study selection")
     return entries
 
 
@@ -92,10 +95,6 @@ def strands_identity():
 
 def native_runtime():
     """The published framework excludes the study's VSC adapter and sealed image lookup."""
-    from decisionsubtext import sofia_site
-
-    if sofia_site.is_sofia():
-        raise RuntimeError(
-            "Sofia Strands execution requires an accepted H200 runtime and input contract"
-        )
-    raise RuntimeError("No accepted DecisionSubtext Strands B200 image and storage contract")
+    raise RuntimeError(
+        "Sofia Strands execution requires an accepted H200 runtime and input contract"
+    )

@@ -5,7 +5,7 @@
 
 The output root is ``$DECISIONSUBTEXT_OUTPUT_ROOT`` or, by default, ``output`` inside the
 repository checkout. On Sofia it must name the output folder of the selected project run.
-The historical Mindwell allocation uses native GPFS PROJECT storage.
+Research jobs are restricted to Tier-1 Sofia.
 
 Inputs owned by DecisionLift (prepared question stores, checkpoints, token audits) are
 resolved by DecisionLift's own ``decisionlift.core.utils.paths``; this module only builds DecisionSubtext's
@@ -26,11 +26,12 @@ OUTPUT_ROOT_ENV = "DECISIONSUBTEXT_OUTPUT_ROOT"
 #: `parents[2]` because this file is `<repo>/src/decisionsubtext/paths.py`.
 REPO_ROOT = Path(__file__).resolve().parents[2]
 #: One name per experiment, used literally as config file, output folder, notebook and Slurm prefix.
-EXPERIMENTS = ("qualification", "experiment1", "experiment2", "synthesis")
+EXPERIMENTS = ("experiment0", "experiment1", "experiment2", "synthesis")
 FIGURES = "figures"
 FIGURE_MANIFEST = "_figures.json"
 CAPTIONS = "CAPTIONS.md"
-REPORT = "_report.txt"
+ALL_RESULTS = "All_Results.md"
+REPORT = "_stdout.txt"
 
 
 def output_root() -> Path:
@@ -38,12 +39,8 @@ def output_root() -> Path:
     if sofia_site.is_sofia():
         return sofia_site.output_root()
     value = os.environ.get(OUTPUT_ROOT_ENV)
-    if (os.getenv("VSC_DATA") or os.getenv("SLURM_JOB_ID")) and (
-        not value
-        or not Path(value).is_absolute()
-        or not decisionlift_paths.native_gpfs_project(Path(value).resolve())
-    ):
-        raise ValueError(f"{OUTPUT_ROOT_ENV} must name native GPFS PROJECT storage")
+    if decisionlift_paths.on_vsc() or os.getenv("SLURM_JOB_ID") or os.getenv("SLURM_CLUSTER_NAME"):
+        raise ValueError("DecisionSubtext compute jobs require Tier-1 Sofia")
     return Path(value).resolve() if value else (REPO_ROOT / "output").resolve()
 
 
@@ -77,7 +74,7 @@ def figures_dir(name: str | None = None) -> Path:
 
 
 def report_path(name: str) -> Path:
-    """The complete printed report of one notebook (`<experiment>/results/notebook/_report.txt`)."""
+    """The complete printed report of one notebook (`<experiment>/results/notebook/_stdout.txt`)."""
     return results_dir(name, "notebook", REPORT)
 
 
@@ -86,14 +83,6 @@ def store_dir(name: str, *parts: str) -> Path:
 
     Never fall back to personal DATA on a cluster.
     """
-    if (
-        not sofia_site.is_sofia()
-        and decisionlift_paths.on_vsc()
-        and not decisionlift_paths.native_gpfs_project(output_root())
-    ):
-        raise ValueError(
-            f"On VSC, {OUTPUT_ROOT_ENV} must name an allocated native GPFS PROJECT folder"
-        )
     target = results_dir(name, *(decisionlift_paths.output_component(p) for p in parts))
     if sofia_site.is_sofia() and target.resolve() != target:
         raise ValueError("Linked Sofia store path")

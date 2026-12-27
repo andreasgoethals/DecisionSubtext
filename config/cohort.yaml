@@ -1,0 +1,159 @@
+# The population every experiment shares: ten released decision models, their untuned twins,
+# the row samples and the depths at which states are read. Change `version` when any of it changes.
+phase: cohort
+version: 4
+
+# `shared`: five 4B models sharing one architecture (Qwen3.5-4B: 32 layers, width 2560). Size and
+# architecture are fixed. Parent weights, readout, attention and training vary.
+# The primary comparison uses both replicates. Windows use replicate 0 only.
+# `other`: five models on other backbones, on one replicate and without windows. They ask whether
+# the findings survive a change of size (2B, 9B), of layer type (attention only) and of family.
+# `recipe` groups models of one publisher, so no recipe counts three times in a robustness check.
+# `lift` is the model's name on DecisionLift's leaderboard, for the SAME released weights only.
+groups:
+  shared: {replicates: [0, 1], windows: true}
+  other: {replicates: [0], windows: false}
+models:
+  kev:
+    label: Kev-4B
+    group: shared
+    recipe: kev
+    repo: jaredpalmer/kev-4b
+    revision: 6cfce5c2fa4b4bd64026336ab649c5ca78857d52
+    parent: base
+    layout: kev
+    readout: pointer
+    attention: causal
+    weights: adapter
+  nox:
+    label: Nox-4B
+    group: shared
+    recipe: nox
+    repo: vllm-sr/Decision-1.0-Nox-4B
+    revision: e3cb3248a36056f1857012166691d6aaa0b293e8
+    parent: instruct
+    layout: nox
+    readout: candidate
+    attention: causal
+    weights: backbone
+  intern:
+    label: Intern-Decision-4B
+    group: shared
+    recipe: intern
+    lift: intern
+    repo: internlm/Intern-Decision-4B
+    revision: 0e5e6aa7d6d750e2b1504ba11a8136cb58aeb3cd   # DecisionLift's pin
+    parent: instruct
+    layout: intern
+    readout: symbols
+    attention: causal
+    weights: full
+    temperature: 1.99241824
+  rev:
+    label: Rev-gen1-mini
+    group: shared
+    recipe: rev
+    repo: delip/Rev-gen1-mini
+    revision: 66cb9dc753b9c39d2638080cbaf02db8b8f18b41
+    parent: instruct
+    layout: rev
+    readout: isolated
+    attention: causal
+    weights: full
+    temperature: 1.0
+  h2o:
+    label: H2O Lightning-4B
+    group: shared
+    recipe: h2o
+    lift: h2o
+    repo: h2oai/h2o-lightning-4b
+    revision: e7b32490c9d2a994bd75a4d1ea7e45716080175e
+    parent: instruct
+    layout: h2o
+    readout: symbols
+    attention: bidirectional
+    weights: full
+    # The product adds a calibration head, temperatures per option count and a yes/no floor.
+    # This study reads the network's own letter logits, before that post-processing.
+    temperature: 1.0
+  kev9:
+    label: Kev-9B            # Kev-4B's recipe, twice the size
+    group: other
+    recipe: kev
+    repo: jaredpalmer/kev-9b
+    revision: db029f08b290afd9fee4aa4bbcd9ae48602d1eb0
+    parent: base9
+    layout: kev
+    readout: pointer
+    attention: causal
+    weights: adapter
+  kev8:
+    label: Kev-8B            # attention in every layer; an earlier generation of Kev's recipe
+    group: other
+    recipe: kev
+    repo: jaredpalmer/kev-8b
+    revision: c80773da7f383f93c4dbff0c0b008e0463f9145a
+    parent: qwen3
+    layout: kev
+    readout: pointer
+    attention: causal
+    weights: adapter
+  nimble:
+    label: Nimble-9B
+    group: other
+    recipe: nimble
+    lift: nimble
+    repo: bespokelabs/Bespoke-Nimble-9B
+    revision: bd792f44ec8e265be861bfcdf4e05967ffe0e858
+    parent: instruct9
+    layout: nimble
+    readout: symbols
+    attention: causal
+    weights: adapter
+    temperature: 1.0
+  strands:
+    label: Strands-2B
+    group: other
+    recipe: strands
+    lift: strands
+    repo: StrandsAgents/strands-decider-2B-qwen3.5-v1-2610
+    revision: 216d1ccb46a9e9b036eb9187b248db98480f77d4
+    parent: base2
+    layout: strands
+    readout: pointer
+    attention: causal
+    weights: adapter
+  gemma:
+    label: Strands-E4B       # Gemma 4; an answer code read by its own trained matrix
+    group: other
+    recipe: strands
+    repo: StrandsAgents/strands-decider-E4B-gemma4-v2-2611
+    revision: 1717bca732ba4ef8c8c531fbc9875fafaf858811
+    parent: gemma
+    layout: strands_chat
+    readout: symbols
+    attention: prefix        # text and question each read in both directions, the text without the question
+    weights: full
+    softcap: 30.0
+parents:
+  instruct: {repo: Qwen/Qwen3.5-4B, revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a, layers: 32, width: 2560}
+  base: {repo: Qwen/Qwen3.5-4B-Base, revision: 1001bb4d826a52d1f399e183466143f4da7b741b, layers: 32, width: 2560}
+  instruct9: {repo: Qwen/Qwen3.5-9B, revision: c202236235762e1c871ad0ccb60c8ee5ba337b9a, layers: 32, width: 4096}
+  base9: {repo: Qwen/Qwen3.5-9B-Base, revision: 68c46c4b3498877f3ef123c856ecfde50c39f404, layers: 32, width: 4096}
+  base2: {repo: Qwen/Qwen3.5-2B-Base, revision: b1485b2fa6dfa1287294f269f5fb618e03d52d7c, layers: 24, width: 2048}
+  qwen3: {repo: Qwen/Qwen3-8B-Base, revision: 49e3418fbbbca6ecbdf9608b4d22e5a407081db4, layers: 36, width: 4096}
+  gemma: {repo: google/gemma-4-E4B-it, revision: ee0ef6023621cff504d758262d4e04895a5af4a2, layers: 42, width: 2560}
+
+# Rows. Outer folds are DecisionLift's. Every choice below ignores labels, except that labels of
+# the sampled rows are read to fit and score. Row order comes from a hash of the request text.
+rows:
+  # Replicates are DecisionLift outer folds: test rows never overlap, training rows do.
+  replicates: [0, 1]
+  max_tokens: 3072          # a row must fit under EVERY layout; longer rows are excluded, never cut
+  fit: 1792                 # trains calibrators, readouts, probes and LoRA
+  select: 256               # chooses penalties, depths and epochs
+  probe: 1024               # never seen by LoRA: fits the probes that compare released and adapted states
+  test: 900                 # scored once, from the outer test fold
+  budgets: {256: {fit: 192, select: 64}, 2048: {fit: 1792, select: 256}}
+  score_levels: 9
+depths: {points: 16}        # residual stream after 0, 1/16, ... 16/16 of the layers (every 2 of 32)

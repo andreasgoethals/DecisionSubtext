@@ -1,1752 +1,890 @@
-"""Figures (qualification pilots, experiment1 inside Strands, experiment2 training Strands, synthesis) at final A4 width.
+"""Figures of the study. Each function answers one question and returns (figure, name, caption).
 
-Every generator yields ``(figure, name, caption)`` and yields nothing for an empty table, so the
-notebooks show a waiting state instead of an empty figure. Inputs are the tables of
-`decisionsubtext.views`: per-dataset gains ("arm minus the same predictor's no-text
-baseline") or fold-paired contrasts ("A minus B") in the fixed headline metric. Raw gains are
-summarised within a task family (classification ΔAUC, regression ΔR²) and never averaged across
-them; the headroom share (gain / (1 - baseline)), the approved headline estimand, is pooled over
-all datasets. Colour is the representation (`STRANDS_COLORS` for the Strands arms,
-`TAR_COLOR`, `PROBE_COLOR`); predictors are marker shapes in one ink; datasets carry equal weight
-and intervals resample datasets.
+Colour has one meaning everywhere. Blue is the model's own answer, orange is what a label-fitted
+readout or training finds, green is a second position or condition, and grey is a reference: the
+untuned parent, words alone, or zero. Models are panels or rows and never colours. Captions say
+what is drawn. Interpretation belongs in the paper.
 """
 
 from __future__ import annotations
 
 import matplotlib.pyplot as plt
 import numpy as np
-from decisionlift.reporting import layout, style
-from matplotlib.colors import TwoSlopeNorm
-from matplotlib.lines import Line2D
-from matplotlib.patches import Patch, Rectangle
+import pandas as pd
+from decisionlift.reporting import style
+from matplotlib.colors import LinearSegmentedColormap
 
-from decisionsubtext.benchmark import MAIN_MODELS
-from decisionsubtext.views import CELLS, FACTORIAL, PREDICTOR_MEAN, PROBES, TAR, ZERO_SHOT
+from decisionsubtext import analysis, cohort, finetune
 
-# Palette of this project's figures. DecisionLift's `decisionlift.reporting.style` owns every shared colour
-# and size; these are the Strands-specific additions that left it with the former Group C.
-#: Strands arms as a lightness ramp of the Strands provider colour (zero-shot darkest).
-STRANDS_COLORS = {
-    "zero_shot": "#AF4C59",
-    "hidden": "#C97A84",
-    "head": "#7E2F3A",
-    "lora": "#D9A0A8",
-    "lora_head": "#5A1F28",
+OWN, FOUND, SECOND = "#257de0", "#f47230", "#00b894"
+GREY, LIGHT, INK = "#7C858E", "#D5DADF", "#2B2F33"
+SHARE = LinearSegmentedColormap.from_list("share", ["#FFFFFF", "#9CC5F4", OWN, "#123F72"])
+# Grey, so the blue and orange marks on top keep their meaning.
+EFFORT = LinearSegmentedColormap.from_list("effort", ["#FFFFFF", "#8A939C"])
+SITES = {
+    "fact": "changed fact",
+    "state": "end of text",
+    "question": "end of question",
+    "options": "option tokens",
+    "trailing": "after options",
+    "readout": "read by readout",
+    "rest": "everything else",
+    "neutral": "neutral donor",
 }
-COHORT_BAND = "#E3E6EA"  # Range of the B1 decision-model cohort's mean gains (joint view).
-COHORT_MEDIAN = "#7C858E"  # The cohort's median model (dashed).
-LAYER_LINES = {12: "--", 24: "-"}  # Hidden-state layer: 12 dashed and open, 24 solid and filled.
-PART_LINES = {0: "-", 1: "--", 2: ":"}  # Qualification cross-fit parts.
-MAP_CMAP = (
-    style.EFFECT_CMAP
-)  # Headroom-share maps: diverging at zero, positive = better than no text.
-MAP_FONT = 7
-BEST_EDGE = "#1F2328"  # Outline of the best arm in a dataset row.
-
-PREDICTORS = MAIN_MODELS
-PREDICTOR_MARKERS = dict(zip(PREDICTORS, ("o", "s", "^", "D", "v", "P", "X"), strict=True))
-FAMILIES = style.TASK_FAMILIES
-FAMILY_UNITS = {"classification": ("Classification", "ΔAUC"), "regression": ("Regression", "ΔR²")}
-POSITIONS = ("state_end", "question_end", "answer")
-POSITION_LABELS = {
-    "state_end": "end of text",
-    "question_end": "end of question",
-    "answer": "<answer>",
+CHECKS = {
+    "publisher_gap": "publisher's code, max",
+    "publisher_mean_gap": "publisher's code, mean",
+    "parent_state_gap": "parent, stock library",
+    "repeat_gap": "same batch twice",
+    "precision_gap": "BF16 against FP32",
+    "batch_gap": "alone against padded",
+    "lens_gap": "lens at last depth",
+    "patch_gap": "copy every position",
+    "stored_gap": "start from stored states",
+    "attention_mode": "attention direction",
+    "aligned_share": "aligned pairs",
+    "usable_tasks": "usable tasks",
+    "fast_kernels": "compiled kernels",
+    "frozen_start_gap": "untrained adapter",
+    "layers_with_gradient": "layers with gradient",
+    "overfit_loss_share": "overfit 32 rows, loss",
+    "weights_restored": "weights restored",
+    "peak_memory_gib": "peak memory, GiB",
 }
-VIEW_LABELS = {"per_column": "per column", "joint": "joint"}
-VIEW_TITLES = {"per_column": "Per text column (PCA32 per column)", "joint": "Joint request (PCA64)"}
-CELL_LABELS = {
-    "zero_shot": "Zero-shot",
-    "head_only": "Head only",
-    "lora_only": "LoRA only",
-    "lora_head": "LoRA + head",
-}
-CELL_COLORS = {
-    "zero_shot": STRANDS_COLORS["zero_shot"],
-    "head_only": STRANDS_COLORS["head"],
-    "lora_only": STRANDS_COLORS["lora"],
-    "lora_head": STRANDS_COLORS["lora_head"],
-}
-TRAINED = ("head_only", "lora_only", "lora_head")
-#: Head only and LoRA + head are both dark in the Strands ramp; the dash separates them in print.
-SEGMENT_LINES = {"head_only": (0, (2.5, 1.2)), "lora_only": "-", "lora_head": "-"}
-HIDDEN = "hidden/joint/answer/L24"
-ENCODERS = {
-    "e5_small_v2_tar": "E5-small",
-    "e5_small_v2": "E5-small",
-    "e5_large_v2": "E5-large",
-    "qwen3_embedding_0_6b": "Qwen3-Emb-0.6B",
-}
-SCOPES = {"per_column32": "per column PCA32", "joint64": "joint PCA64", "joint": "joint"}
-COMPARISON_LABELS = {
-    "answer_last_vs_strands_probabilities": "<answer> L24 vs probabilities",
-    "answer_last_plus_probabilities_vs_probabilities": "<answer> L24 + probabilities vs probabilities",
-    "question_end_vs_state_end": "end of question vs end of text",
-    "answer_vs_question_end": "<answer> vs end of question",
-    "last_vs_middle_layer": "layer 24 vs layer 12",
-    "lora_vs_zero_shot": "LoRA only vs zero-shot",
-    "head_only_vs_zero_shot": "Head only vs zero-shot",
-    "lora_vs_head_only": "LoRA only vs head only",
-    "lora_head_vs_lora_only": "LoRA + head vs LoRA only",
-}
-#: experiment1 contrast groups of the comparison forest (header, comparison prefix), in reading order.
-C1_GROUPS = (
-    ("<answer> L24 vector minus Strands' probabilities", "answer_last_vs_strands_probabilities"),
-    (
-        "<answer> L24 + probabilities minus probabilities",
-        "answer_last_plus_probabilities_vs_probabilities",
-    ),
-    ("End of question minus end of text", "question_end_vs_state_end"),
-    ("<answer> minus end of question", "answer_vs_question_end"),
-    ("Layer 24 minus layer 12", "last_vs_middle_layer"),
-)
-C2_CELL_CONTRASTS = (
-    "lora_vs_zero_shot",
-    "head_only_vs_zero_shot",
-    "lora_vs_head_only",
-    "lora_head_vs_lora_only",
-)
-#: The ladder's rungs: label-free, trained on labels, label-using references.
-RUNG_GROUPS = (
-    ("Strands, no labels", (ZERO_SHOT, HIDDEN)),
-    ("Strands trained on labels", tuple(CELLS[c] for c in TRAINED)),
-    ("Label-using references", (*TAR, PROBES[0])),
-)
-RUNG_SHORT = {
-    ZERO_SHOT: "Zero-shot\nprobabilities",
-    HIDDEN: "<answer>\nL24 vector",
-    CELLS["head_only"]: "Head\nonly",
-    CELLS["lora_only"]: "LoRA\nonly",
-    CELLS["lora_head"]: "LoRA\n+ head",
-    TAR[0]: "TAR\nper col. 32",
-    TAR[1]: "TAR\njoint 64",
-    PROBES[0]: "Classifier\nE5-small",
-}
-MEAN_MARKER = "D"
-CI_TEXT = "pointwise 95% dataset-bootstrap percentile interval (2,000 draws)"
-RAW_TEXT = (
-    "raw gains stay within a task family (classification: binary ROC-AUC and multiclass macro "
-    "one-vs-rest ROC-AUC; regression: R²)"
-)
-SHARE_TEXT = (
-    "Headroom share = gain over the same predictor's no-text baseline divided by that "
-    "baseline's headroom (1 − baseline score), so AUC and R² datasets share one scale"
-)
 
 
-def rung_color(representation: str) -> str:
-    """Colour of a ladder rung or experiment1 arm (Strands ramp, TAR, classifier)."""
-    parts = representation.split("/")
-    if representation == ZERO_SHOT or parts[0] in ("decision", "hidden+decision"):
-        return STRANDS_COLORS["zero_shot"]
-    if parts[0] == "hidden":
-        return STRANDS_COLORS["hidden"]
-    if parts[0] == "adapted":
-        return CELL_COLORS[parts[2]]
-    if parts[0] == "tar":
-        return style.TAR_COLOR
-    if parts[0] == "probe":
-        return style.PROBE_COLOR
-    if parts[0] == "baseline":
-        return style.NON_TEXT_COLOR
-    return style.PREDICTOR_INK
+def render(save, item):
+    """Save and show one figure in a notebook."""
+    fig, name, caption = item
+    save(fig, name, caption)
+    plt.show()
+    plt.close(fig)
 
 
-# ----------------------------------------------------------------------------- labels
+COLUMNS = 5  # panels side by side
 
 
-def label(representation: str) -> str:
-    """Readable name of an arm, reference arm or contrast label."""
-    parts = representation.split("/")
-    if parts[0] == "hidden":
-        return f"{POSITION_LABELS[parts[2]]}, layer {parts[3][1:]}, {VIEW_LABELS[parts[1]]}"
-    if parts[0] == "hidden+decision":
-        return f"<answer> L24 + probabilities, {VIEW_LABELS[parts[1]]}"
-    if parts[0] == "decision":
-        return f"Strands probabilities, {VIEW_LABELS[parts[1]]}"
-    if parts[0] == "adapted":
-        return CELL_LABELS[parts[2]]
-    if parts[0] == "tar":
-        return f"TAR {ENCODERS.get(parts[1], parts[1])}, {SCOPES.get(parts[2], parts[2])}"
-    if parts[0] == "probe":
-        return f"Label-trained classifier, {ENCODERS.get(parts[1], parts[1])}"
-    if parts[0] in COMPARISON_LABELS:
-        extra = [VIEW_LABELS.get(p) or POSITION_LABELS.get(p) or f"L{p}" for p in parts[1:]]
-        return COMPARISON_LABELS[parts[0]] + (f" ({', '.join(extra)})" if extra else "")
-    cell = parts[0].split("_vs_")[0]
-    if cell in CELL_LABELS and len(parts) >= 4:  # <cell>_vs_<family>/<family>/<encoder>/<scope>
-        family = {"tar": "TAR", "probe": "classifier"}[parts[1]]
-        scope = "" if parts[1] == "probe" else f", {SCOPES.get(parts[3], parts[3])}"
-        return f"{CELL_LABELS[cell]} vs {family} {ENCODERS.get(parts[2], parts[2])}{scope}"
-    return representation
+def _panels(names, rows=1, height=2.0):
+    """`rows` stacked panels per model, five models side by side. Returns axes [row, model].
+
+    Every model keeps its own layer axis. Panels of one row share their vertical axis.
+    """
+    blocks = -(-len(names) // COLUMNS)
+    size = style.WIDTH_FULL, min(4.8, height * rows * blocks)
+    columns = min(COLUMNS, len(names))
+    fig, grid = plt.subplots(rows * blocks, columns, figsize=size, squeeze=False)
+    axes = np.empty((rows, len(names)), dtype=object)
+    for ax in grid.flat[:]:
+        ax.set_visible(False)
+    for j, name in enumerate(names):
+        block, column = divmod(j, COLUMNS)
+        for i in range(rows):
+            ax = axes[i, j] = grid[block * rows + i, column]
+            ax.set_visible(True)
+            if j:
+                ax.sharey(axes[i, 0])
+            if column:
+                ax.tick_params(labelleft=False)
+        axes[0, j].set_title(analysis.models()[name], fontsize=8)
+    return fig, axes
 
 
-def dataset_label(dataset_id: str, names=None) -> str:
-    if names and dataset_id in names:
-        return names[dataset_id]
-    return " ".join(dataset_id.split("_")[2:]).title()
+def _left(axes, row, text):
+    """Label the first panel of every block."""
+    for ax in axes[row, ::COLUMNS]:
+        ax.set_ylabel(text)
 
 
-def _present(summary, rows):
-    found = set(summary.representation) if summary is not None and not summary.empty else set()
-    return [r for r in rows if r in found]
+def _depth_axis(ax, model, label=True):
+    top = cohort.layers(model)
+    ax.set_xlim(0, top)
+    ax.set_xticks([0, top // 2, top])
+    if label:
+        ax.set_xlabel("layers passed")
 
 
-def _family_of(task_type: str) -> str:
-    return "regression" if task_type == "regression" else "classification"
+def _share_axis(ax):
+    """One axis for models of different depth."""
+    ax.set_xlim(0, 1)
+    ax.set_xticks([0, 0.25, 0.5, 0.75, 1], ["0", "¼", "½", "¾", "all"])
+    ax.set_xlabel("share of the network's layers passed")
 
 
-def _family_n(summary, family):
-    data = summary[summary.task_family.eq(family) & summary.model_id.eq(PREDICTOR_MEAN)]
-    if data.empty:
-        return "0"
-    low, high = int(data.datasets.min()), int(data.datasets.max())
-    return str(high) if low == high else f"{low}–{high}"
-
-
-def _family_title(ax, summary, family, prefix=""):
-    name, unit = FAMILY_UNITS[family]
-    n = _family_n(summary, family)
-    ax.set_title(f"{prefix}{name} ({unit}, {n} datasets)", fontsize=8)
-
-
-def _predictor_handles(models=PREDICTORS):
-    return [
-        Line2D(
-            [],
-            [],
-            ls="none",
-            marker=PREDICTOR_MARKERS[m],
-            ms=3.6,
-            mfc="none",
-            mec=style.PREDICTOR_INK,
-            mew=0.7,
-            label=style.PREDICTOR_LABELS.get(m, m),
-        )
-        for m in models
-    ]
-
-
-def _mean_handles(color=style.PREDICTOR_INK):
-    return [
-        Line2D(
-            [],
-            [],
-            ls="-",
-            lw=0.9,
-            marker=MEAN_MARKER,
-            ms=3.8,
-            color=color,
-            label="Mean over predictors (95% CI)",
-        ),
-        Line2D(
-            [], [], ls="none", marker="|", ms=6, mew=1.2, color=color, label="Median over datasets"
-        ),
-    ]
-
-
-def _no_data(ax, text="not in export"):
-    ax.text(
-        0.5,
-        0.5,
-        text,
-        transform=ax.transAxes,
-        ha="center",
-        va="center",
-        fontsize=7,
-        color=style.MEDIAN_COLOR,
-    )
-
-
-# ----------------------------------------------------------------------------- forests
-
-
-def family_forest(
-    summary,
-    rows,
-    *,
-    name,
-    caption,
-    xlabel="{unit}",
-    groups=None,
-    colors=None,
-    annotations=None,
-    annotation_title=None,
-    labels=None,
-    bands=None,
-    band_labels=None,
-):
-    """Two panels (classification ΔAUC | regression ΔR²): per arm the predictor mean with its
-    dataset-bootstrap interval and dataset median, and each predictor's equal-dataset mean as a
-    hollow marker. ``groups`` = ((title, rows), ...) adds bold header rows; ``bands`` =
-    {family: (low, median, high)} draws a reference band behind every row."""
-    if summary is None or summary.empty:
+def _band(ax, table, colour, label, **line):
+    """Mean over datasets with its 95% interval."""
+    if table.empty:
         return
-    if groups is None:
-        groups = ((None, rows),)
-    layout_rows = []  # (label, representation or None)
-    for title, members in groups:
-        members = _present(summary, members)
-        if not members:
-            continue
-        if title:
-            layout_rows.append((title, None))
-        layout_rows += [((labels or {}).get(r) or label(r), r) for r in members]
-    if not any(r for _, r in layout_rows):
-        return
-    colors = colors or {}
-    height = min(style.MAX_HEIGHT, 1.3 + 0.19 * len(layout_rows))
-    fig, axes = plt.subplots(
-        1, 2, figsize=(style.WIDTH_FULL, height), sharey=True, layout="constrained"
-    )
-    y = np.arange(len(layout_rows))
-    for ax, family in zip(axes, FAMILIES):
-        data = summary[summary.task_family.eq(family)]
-        band = (bands or {}).get(family)
-        if band is not None and np.isfinite(band[0]):
-            ax.axvspan(band[0], band[2], color=COHORT_BAND, lw=0, zorder=0)
-            ax.axvline(band[1], color=COHORT_MEDIAN, lw=0.9, ls="--", zorder=0.5)
-        for position, (_, rep) in zip(y, layout_rows):
-            if rep is None:
-                continue
-            rows_rep = data[data.representation.eq(rep)]
-            for model, frame in rows_rep[rows_rep.model_id.ne(PREDICTOR_MEAN)].groupby("model_id"):
-                ax.plot(
-                    frame.mean_raw_gain,
-                    [position] * len(frame),
-                    ls="none",
-                    marker=PREDICTOR_MARKERS.get(model, "o"),
-                    ms=3.2,
-                    mfc="none",
-                    mec=style.PREDICTOR_INK,
-                    mew=0.5,
-                    alpha=0.55,
-                    zorder=2,
-                )
-            mean = rows_rep[rows_rep.model_id.eq(PREDICTOR_MEAN)]
-            if mean.empty:
-                continue
-            m = mean.iloc[0]
-            color = colors.get(rep, style.PREDICTOR_INK)
-            ax.errorbar(
-                m.mean_raw_gain,
-                position,
-                xerr=[[m.mean_raw_gain - m.raw_ci_low], [m.raw_ci_high - m.mean_raw_gain]],
-                fmt=MEAN_MARKER,
-                ms=4.4,
-                color=color,
-                mec="black",
-                mew=0.4,
-                lw=1.0,
-                capsize=0,
-                ecolor=style.PREDICTOR_INK,
-                zorder=4,
-            )
-            ax.plot(
-                m.median_raw_gain,
-                position,
-                ls="none",
-                marker="|",
-                ms=6,
-                mew=1.2,
-                color=style.PREDICTOR_INK,
-                zorder=5,
-            )
-        ax.axvline(0, color=style.MEDIAN_COLOR, lw=0.7, zorder=1)
-        layout.light_grid(ax)
-        _family_title(ax, summary, family)
-        ax.set_xlabel(xlabel.format(unit=FAMILY_UNITS[family][1]), fontsize=7.5)
-        ax.tick_params(axis="x", labelsize=7)
-    axes[0].set_yticks(y, [text for text, _ in layout_rows], fontsize=7)
-    for tick, (_, rep) in zip(axes[0].get_yticklabels(), layout_rows):
-        if rep is None:
-            tick.set_fontweight("bold")
-    axes[0].set_ylim(len(layout_rows) - 0.5, -0.5)
-    axes[0].tick_params(axis="y", length=0)
-    if annotations:
-        for position, (_, rep) in zip(y, layout_rows):
-            if rep in annotations:
-                axes[1].annotate(
-                    annotations[rep],
-                    (1.02, position),
-                    xycoords=("axes fraction", "data"),
-                    va="center",
-                    ha="left",
-                    fontsize=7,
-                    color=style.MEDIAN_COLOR,
-                    annotation_clip=False,
-                )
-        if annotation_title:
-            axes[1].annotate(
-                annotation_title,
-                (1.02, 1.0),
-                xycoords="axes fraction",
-                va="bottom",
-                ha="left",
-                fontsize=7,
-                fontweight="bold",
-                color=style.MEDIAN_COLOR,
-            )
-    models = [m for m in PREDICTORS if m in set(summary.model_id)]
-    extra = _mean_handles()
-    if bands:
-        extra += [
-            Patch(color=COHORT_BAND, label=(band_labels or ("Cohort range",))[0]),
-            Line2D(
-                [],
-                [],
-                color=COHORT_MEDIAN,
-                lw=0.9,
-                ls="--",
-                label=(band_labels or ("", "Cohort median"))[1],
-            ),
-        ]
-    fig.legend(
-        handles=[*extra, *_predictor_handles(models)],
-        loc="outside lower center",
-        ncol=5 if not bands else 4,
-        frameon=False,
-        fontsize=7,
-        handletextpad=0.3,
-        columnspacing=0.9,
-    )
-    yield fig, name, caption
+    table = table.sort_values("depth")
+    ax.fill_between(table["depth"], table["low"], table["high"], color=colour, alpha=0.16, lw=0)
+    ax.plot(table["depth"], table["mean"], color=colour, label=label, **{"lw": 1.5, **line})
 
 
-def _forest_caption(what, difference=False):
-    quantity = (
-        "the fold-paired difference A minus B (positive favours A)"
-        if difference
-        else "the gain over the same predictor's no-text baseline"
-    )
-    return (
-        f"{what}. Per dataset, {quantity} is the five-fold mean in the headline metric; {RAW_TEXT}, "
-        "shown in separate panels. Filled diamond: equal-dataset mean of the per-dataset mean "
-        f"over the seven predictors, with its {CI_TEXT}; vertical tick: median over datasets; "
-        "hollow markers: each predictor's equal-dataset mean (shape = predictor). Only datasets "
-        "with five finite folds for every predictor enter the predictor mean; n per panel in its title."
-    )
+def _legend(fig, axes, ncols=4):
+    found = {}
+    for ax in np.ravel(axes):
+        for handle, label in zip(*ax.get_legend_handles_labels()):
+            found.setdefault(label, handle)
+    fig.legend(found.values(), found.keys(), loc="outside lower center", ncols=ncols, fontsize=7)
 
 
-def c1_gains(summary, *, name):
-    """Supporting experiment1 forest: every hidden-state arm of both views (and the vector + probabilities arms) against no text."""
-    groups, labels, colors = [], {}, {}
-    for view in VIEW_LABELS:
-        probabilities = f"decision/{view}/strands"
-        plus = f"hidden+decision/{view}/answer/L24/strands"
-        hidden = [f"hidden/{view}/{p}/L{layer}" for p in POSITIONS for layer in (12, 24)]
-        groups.append((VIEW_TITLES[view], [probabilities, *hidden, plus]))
-        labels[probabilities] = "Strands' own probabilities (B1)"
-        labels[plus] = "<answer> L24 + probabilities"
-        labels.update(
-            {h: f"{POSITION_LABELS[h.split('/')[2]]}, layer {h.split('/')[3][1:]}" for h in hidden}
-        )
-        colors.update(
-            {
-                probabilities: STRANDS_COLORS["zero_shot"],
-                plus: STRANDS_COLORS["zero_shot"],
-                **{h: STRANDS_COLORS["hidden"] for h in hidden},
-            }
-        )
-    yield from family_forest(
-        summary,
-        [],
-        groups=groups,
-        labels=labels,
-        colors=colors,
-        name=name,
-        xlabel="Gain over no text ({unit}; higher = better)",
-        caption=_forest_caption(
-            "Every experiment1 arm added to the non-text columns: Strands hidden states at three prompt positions and "
-            "layers 12 and 24 (one PCA32 block per text column, or PCA64 of the joint request, fitted on "
-            "outer-training rows), the <answer> layer-24 vector together with Strands' probabilities (L24+P), "
-            "and Strands' own probabilities of the same view (B1 arm, same folds) as reference. Diamond "
-            "colour: light rose = hidden state, dark rose = uses Strands' probabilities"
-        ),
-    )
+def _zero(ax, axis="y"):
+    draw = ax.axhline if axis == "y" else ax.axvline
+    draw(0, color=GREY, lw=0.6, zorder=0)
 
 
-def c1_contrasts(summary, *, name):
-    """experiment1 fold-paired comparisons in one grouped forest (both views)."""
-    if summary is None or summary.empty:
-        return
-    names = sorted(set(summary.representation))
-    groups, labels = [], {}
-    for title, prefix in C1_GROUPS:
-        members = [n for n in names if n.split("/")[0] == prefix]
-        members.sort(key=lambda n: (n.split("/")[1] != "per_column", n))
-        for member in members:
-            parts = member.split("/")[1:]
-            extra = [VIEW_LABELS.get(p) or POSITION_LABELS.get(p) or f"layer {p}" for p in parts]
-            labels[member] = ", ".join(extra)
-        groups.append((title, members))
-    yield from family_forest(
-        summary,
-        [],
-        groups=groups,
-        labels=labels,
-        name=name,
-        xlabel="Difference A − B ({unit}; positive favours A)",
-        caption=_forest_caption(
-            "The approved experiment1 comparisons, per text column and joint request (bold headers name A minus B): "
-            "the <answer> layer-24 vector against and together with Strands' own probabilities, each later "
-            "prompt position against the earlier one at layers 12 and 24, and layer 24 against layer 12 at "
-            "each position",
-            difference=True,
-        ),
-    )
+def _names(frame):
+    present = set(frame["model"])
+    return [m for m in cohort.models() if m in present]
 
 
-def c2_cells(summary, contrasts, *, name):
-    """experiment2: the four cells against no text, then the four approved comparisons between cells."""
-    import pandas as pd
-
-    parts = [t for t in (summary, contrasts) if t is not None and not t.empty]
-    if not parts:
-        return
-    data = pd.concat(parts, ignore_index=True)
-    labels = {
-        CELLS["zero_shot"]: "Zero-shot (B1 Strands joint)",
-        **{CELLS[c]: CELL_LABELS[c] for c in TRAINED},
-        **{c: COMPARISON_LABELS[c].replace(" vs ", " − ") for c in C2_CELL_CONTRASTS},
-    }
-    groups = (
-        ("Gain over no text", list(CELLS.values())),
-        ("Approved comparisons (A − B)", list(C2_CELL_CONTRASTS)),
-    )
-    yield from family_forest(
-        data,
-        [],
-        groups=groups,
-        labels=labels,
-        name=name,
-        colors={rep: CELL_COLORS[cell] for cell, rep in CELLS.items()},
-        xlabel="Gain or difference ({unit}; higher = better / favours A)",
-        caption=_forest_caption(
-            "Strands on the joint question without labels (zero-shot, the B1 Strands joint arm) and after "
-            "cross-fitted training on the dataset's labels (head only, LoRA only, LoRA + head; three parts per "
-            "outer training fold), each against the same predictor's no-text baseline (upper rows), and the "
-            "four approved fold-paired comparisons between the cells (lower rows, A minus B, positive favours "
-            "A). Diamond colour: experiment2 cell; ink: comparison"
-        ),
-    )
+def _spread(count, width=0.3):
+    """Fixed vertical offsets, so dots of equal value stay visible."""
+    return np.linspace(-width / 2, width / 2, count) if count > 1 else np.zeros(count)
 
 
-# ------------------------------------------------------------------- experiment1: position path
+# --------------------------------------------------------------------------- experiment 0
+def gate_matrix(checks):
+    """Which measurement is trustworthy, for which model?"""
+    names = _names(checks)
+    table = checks.set_index(["check", "model"])
+    fig, ax = plt.subplots(figsize=(style.WIDTH_FULL, 4.3))
+    for i, check in enumerate(CHECKS):
+        for j, model in enumerate(names):
+            row = table.loc[(check, model)]
+            fill, edge = ("#F3F6F9", "white") if row["passed"] else (FOUND, "white")
+            ax.add_patch(plt.Rectangle((j, i), 1, 1, facecolor=fill, edgecolor=edge, lw=1.5))
+            text = "ok" if row["passed"] else "fails"
+            if pd.notna(row["value"]) and check != "attention_mode":
+                text = f"{row['value']:.3g}" + ("" if row["passed"] else " (fails)")
+            elif check == "attention_mode":
+                text = row["note"].removeprefix("early text sees the end of: ")
+            elif row["passed"] and check in {"publisher_gap", "publisher_mean_gap"}:
+                text = "tokens only"
+            elif row["passed"] and check == "stored_gap":
+                text = "n/a"
+            ax.text(j + 0.5, i + 0.5, text, ha="center", va="center", fontsize=6.5, color=INK)
+        limit = table.loc[(check, names[0]), "limit"]
+        if pd.notna(limit):
+            from decisionsubtext.gates import AT_LEAST
 
-
-def position_path(summary, *, name):
-    """experiment1 summary: gain along the prompt (end of text -> end of question -> <answer>) at layers
-    12 and 24, per view and task family, against Strands' own probabilities (with intervals)."""
-    if summary is None or summary.empty:
-        return
-    reps = [
-        f"hidden/{v}/{p}/L{layer}" for v in VIEW_LABELS for p in POSITIONS for layer in (12, 24)
-    ]
-    if not _present(summary, reps):
-        return
-    fig, axes = plt.subplots(
-        2, 2, figsize=(style.WIDTH_FULL, 4.5), sharex=True, sharey="col", layout="constrained"
-    )
-    x = np.arange(len(POSITIONS))
-    color = STRANDS_COLORS["hidden"]
-    edge = STRANDS_COLORS["head"]
-    reference_color = STRANDS_COLORS["zero_shot"]
-    mean = summary[summary.model_id.eq(PREDICTOR_MEAN)]
-    for row, view in enumerate(VIEW_LABELS):
-        for col, family in enumerate(FAMILIES):
-            ax = axes[row, col]
-            data = mean[mean.task_family.eq(family)].set_index("representation")
-            reference = f"decision/{view}/strands"
-            if reference in data.index:
-                r = data.loc[reference]
-                ax.axhspan(
-                    r.raw_ci_low, r.raw_ci_high, color=reference_color, alpha=0.10, lw=0, zorder=0
-                )
-                ax.axhline(r.mean_raw_gain, color=reference_color, lw=1.0, ls=":", zorder=1)
-            drawn = False
-            for layer, offset in ((12, -0.07), (24, 0.07)):
-                labels = [f"hidden/{view}/{p}/L{layer}" for p in POSITIONS]
-                values = data.reindex(labels)
-                if values.mean_raw_gain.isna().all():
-                    continue
-                drawn = True
-                filled = layer == 24
-                ax.errorbar(
-                    x + offset,
-                    values.mean_raw_gain,
-                    yerr=[
-                        values.mean_raw_gain - values.raw_ci_low,
-                        values.raw_ci_high - values.mean_raw_gain,
-                    ],
-                    color=color,
-                    ecolor=color,
-                    elinewidth=0.9,
-                    lw=1.3,
-                    ls=LAYER_LINES[layer],
-                    marker="o",
-                    ms=4.2,
-                    mfc=color if filled else "white",
-                    mec=edge,
-                    mew=0.6,
-                    capsize=0,
-                    zorder=3,
-                )
-            plus = f"hidden+decision/{view}/answer/L24/strands"
-            if plus in data.index:
-                p = data.loc[plus]
-                ax.errorbar(
-                    x[-1] + 0.45,
-                    p.mean_raw_gain,
-                    yerr=[[p.mean_raw_gain - p.raw_ci_low], [p.raw_ci_high - p.mean_raw_gain]],
-                    fmt="*",
-                    ms=7.5,
-                    color=reference_color,
-                    mec="black",
-                    mew=0.3,
-                    ecolor=reference_color,
-                    elinewidth=0.9,
-                    capsize=0,
-                    zorder=4,
-                )
-            if not drawn:
-                _no_data(ax)
-            ax.axhline(0, color=style.MEDIAN_COLOR, lw=0.6, zorder=0)
-            layout.light_grid(ax, "y")
-            ax.tick_params(labelsize=7)
-            ax.set_xlim(-0.3, len(POSITIONS) - 0.3)
-            _family_title(ax, summary, family, prefix=f"{'abcd'[2 * row + col]}  ")
-            if col == 0:
-                ax.set_ylabel(
-                    f"{VIEW_TITLES[view]}\ngain over no text ({FAMILY_UNITS[family][1]})",
-                    fontsize=7.5,
-                )
-            else:
-                ax.set_ylabel(f"Gain over no text ({FAMILY_UNITS[family][1]})", fontsize=7.5)
-    for ax in axes[1]:
-        ax.set_xticks(
-            [*x, x[-1] + 0.45], [*(POSITION_LABELS[p] for p in POSITIONS), "L24+P"], fontsize=7
-        )
-    handles = [
-        Line2D(
-            [],
-            [],
-            color=color,
-            lw=1.3,
-            marker="o",
-            ms=4.2,
-            mec=edge,
-            mew=0.6,
-            label="Hidden state, layer 24",
-        ),
-        Line2D(
-            [],
-            [],
-            color=color,
-            lw=1.3,
-            ls="--",
-            marker="o",
-            ms=4.2,
-            mfc="white",
-            mec=edge,
-            mew=0.6,
-            label="Hidden state, layer 12",
-        ),
-        Line2D(
-            [],
-            [],
-            color=reference_color,
-            lw=1.0,
-            ls=":",
-            label="Strands' own probabilities (B1) ± 95% CI",
-        ),
-        Line2D(
-            [],
-            [],
-            ls="none",
-            marker="*",
-            ms=7.5,
-            color=reference_color,
-            mec="black",
-            mew=0.3,
-            label="<answer> L24 + probabilities",
-        ),
-    ]
-    fig.legend(handles=handles, loc="outside lower center", ncol=2, frameon=False, fontsize=7)
-    caption = (
-        "Strands hidden states added to the non-text columns, read at three prompt positions (last token of the "
-        "state text, last token of the question, the <answer> token; x) and two layers (12 dashed and open, 24 "
-        "solid and filled; points offset horizontally). Rows: per text column (PCA32 per column) and joint "
-        "request (PCA64); columns: task families, with a shared y-scale per column "
-        f"({RAW_TEXT}). Point: equal-dataset mean over datasets of the per-dataset mean gain over the seven "
-        f"predictors (five-fold mean gain over the same predictor's no-text baseline); bars: {CI_TEXT}. Dotted "
-        "line and shaded band: Strands' own probabilities of the same view (B1 arm, same folds) with its "
-        "interval; star: the <answer> layer-24 vector together with those probabilities (L24+P). n per panel in "
-        "its title."
-    )
-    yield fig, name, caption
-
-
-def c1_dataset_scatter(gains, *, name, names=None):
-    """Per dataset: gain of the <answer> L24 vector against the gain of Strands' probabilities."""
-    if gains is None or gains.empty:
-        return
-    data = gains[gains.model_id.eq(PREDICTOR_MEAN)]
-    pairs = []
-    for view in VIEW_LABELS:
-        x = data[data.representation.eq(f"decision/{view}/strands")].set_index("dataset_id")
-        y = data[data.representation.eq(f"hidden/{view}/answer/L24")].set_index("dataset_id")
-        both = x.index.intersection(y.index)
-        if len(both):
-            pairs.append((view, x.loc[both], y.loc[both]))
-    if not pairs:
-        return
-    fig, axes = plt.subplots(1, 2, figsize=(style.WIDTH_FULL, 3.2), layout="constrained")
-    markers = {"binary_classification": "o", "multiclass_classification": "s", "regression": "D"}
-    for ax, family in zip(axes, FAMILIES):
-        values, notes = [], []
-        for view, x, y in pairs:
-            keep = x.task_type.map(_family_of).eq(family)
-            if not keep.any():
-                continue
-            for dataset in x.index[keep]:
-                ax.plot(
-                    x.loc[dataset, "raw_gain"],
-                    y.loc[dataset, "raw_gain"],
-                    ls="none",
-                    marker=markers[x.loc[dataset, "task_type"]],
-                    ms=4.3,
-                    color=style.MODE_COLORS[view],
-                    mec="white",
-                    mew=0.3,
-                    alpha=0.9,
-                    zorder=3,
-                )
-            above = int((y.loc[keep, "raw_gain"] > x.loc[keep, "raw_gain"]).sum())
-            notes.append(
-                (view, f"{VIEW_LABELS[view]}: vector higher on {above} of {int(keep.sum())}")
-            )
-            values += [*x.loc[keep, "raw_gain"], *y.loc[keep, "raw_gain"]]
-        name_, unit = FAMILY_UNITS[family]
-        if values:
-            low, high = min(values + [0]), max(values + [0])
-            pad = 0.06 * (high - low or 1)
-            lims = (low - pad, high + pad)
-            ax.fill_between(
-                lims,
-                lims,
-                [lims[1]] * 2,
-                color=STRANDS_COLORS["hidden"],
-                alpha=0.07,
-                lw=0,
-                zorder=0,
-            )
-            ax.plot(lims, lims, color=style.MEDIAN_COLOR, lw=0.7, ls="--", zorder=1)
-            ax.set_xlim(lims)
-            ax.set_ylim(lims)
-            ax.set_aspect("equal", adjustable="box")
-            for i, (view, text) in enumerate(notes):
-                ax.text(
-                    0.03,
-                    0.97 - 0.07 * i,
-                    text,
-                    transform=ax.transAxes,
-                    ha="left",
-                    va="top",
-                    fontsize=7,
-                    color=style.MODE_COLORS[view],
-                )
-        else:
-            _no_data(ax)
-        n = len({d for _, x, _ in pairs for d, t in x.task_type.items() if _family_of(t) == family})
-        ax.set_title(f"{'ab'[FAMILIES.index(family)]}  {name_} ({unit}, {n} datasets)", fontsize=8)
-        ax.axhline(0, color=style.GRID_COLOR, lw=0.6, zorder=0)
-        ax.axvline(0, color=style.GRID_COLOR, lw=0.6, zorder=0)
-        ax.set_xlabel(f"Strands' probabilities: gain over no text ({unit})", fontsize=7.5)
-        ax.set_ylabel(f"<answer> L24 vector: gain over no text ({unit})", fontsize=7.5)
-        ax.tick_params(labelsize=7)
-    handles = [
-        Line2D(
-            [],
-            [],
-            ls="none",
-            marker="o",
-            ms=4,
-            color=style.MODE_COLORS[v],
-            label=f"{VIEW_LABELS[v].capitalize()} view",
-        )
-        for v in VIEW_LABELS
-    ]
-    handles += [
-        Line2D(
-            [],
-            [],
-            ls="none",
-            marker=markers[t],
-            ms=4,
-            color=style.MEDIAN_COLOR,
-            label=layout.TASK_LABELS[t],
-        )
-        for t in markers
-    ]
-    fig.legend(handles=handles, loc="outside lower center", ncol=5, frameon=False, fontsize=7)
-    caption = (
-        "One point per dataset and view: the gain over the no-text baseline of the <answer> layer-24 hidden "
-        "vector (y; PCA32 per column or PCA64 joint) against that of Strands' own probabilities of the same "
-        "view (x; B1 arm, same folds), each the mean over the seven predictors of the five-fold mean gain. "
-        "Dashed line: identity; shaded half-plane above it: the vector adds more than the probabilities "
-        "(counts per view in the panel). Colour: view; shape: task type; "
-        f"{RAW_TEXT}."
-    )
-    yield fig, name, caption
-
-
-# ------------------------------------------------------------------- experiment2: 2 x 2 design
-
-
-def factorial_plot(summary, *, name):
-    """experiment2 summary: 2 x 2 interaction (head trained on x, LoRA as line), raw gain per task family,
-    with TAR and the label-trained classifier as reference lines."""
-    if summary is None or summary.empty:
-        return
-    mean = summary[summary.model_id.eq(PREDICTOR_MEAN)]
-    if not set(CELLS.values()) & set(mean.representation):
-        return
-    fig, axes = plt.subplots(1, 2, figsize=(style.WIDTH_FULL, 3.1), layout="constrained")
-    references = {
-        TAR[0]: dict(color=style.TAR_COLOR, ls="-"),
-        TAR[1]: dict(color=style.TAR_COLOR, ls="--"),
-        PROBES[0]: dict(color=style.PROBE_COLOR, ls="-."),
-    }
-    lines = {False: ("zero_shot", "head_only"), True: ("lora_only", "lora_head")}
-    line_colors = {False: STRANDS_COLORS["zero_shot"], True: STRANDS_COLORS["lora_head"]}
-    for ax, family in zip(axes, FAMILIES):
-        data = mean[mean.task_family.eq(family)].set_index("representation")
-        for rep, kw in references.items():
-            if rep in data.index:
-                ax.axhline(data.loc[rep].mean_raw_gain, lw=0.9, zorder=2, **kw)
-        for lora, cells in lines.items():
-            offset = 0.04 if lora else -0.04
-            xs, ys = [], []
-            for cell in cells:
-                rep = CELLS[cell]
-                if rep not in data.index:
-                    continue
-                row = data.loc[rep]
-                x = FACTORIAL[cell][1] + offset
-                ax.errorbar(
-                    x,
-                    row.mean_raw_gain,
-                    yerr=[
-                        [row.mean_raw_gain - row.raw_ci_low],
-                        [row.raw_ci_high - row.mean_raw_gain],
-                    ],
-                    fmt="o",
-                    ms=5.2,
-                    color=CELL_COLORS[cell],
-                    mec="black",
-                    mew=0.5,
-                    lw=0.9,
-                    ecolor=style.PREDICTOR_INK,
-                    capsize=0,
-                    zorder=4,
-                )
-                ax.plot(
-                    x + 0.09 * (1 if lora else -1),
-                    row.median_raw_gain,
-                    ls="none",
-                    marker="_",
-                    ms=6,
-                    mew=1.4,
-                    color=style.PREDICTOR_INK,
-                    zorder=4,
-                )
-                ax.annotate(
-                    CELL_LABELS[cell],
-                    (x, row.mean_raw_gain),
-                    xytext=(14 if lora else -14, 0),
-                    textcoords="offset points",
-                    ha="left" if lora else "right",
-                    va="center",
-                    fontsize=7,
-                    color=style.PREDICTOR_INK,
-                )
-                xs.append(x)
-                ys.append(row.mean_raw_gain)
-            if len(xs) == 2:
-                ax.plot(xs, ys, color=line_colors[lora], lw=1.2, ls="-" if lora else "--", zorder=3)
-        ax.axhline(0, color=style.MEDIAN_COLOR, lw=0.6, zorder=1)
-        ax.set_xticks([0, 1], ["Released head", "Head trained"], fontsize=7.5)
-        ax.set_xlim(-0.6, 1.6)
-        layout.light_grid(ax, "y")
-        ax.tick_params(axis="y", labelsize=7)
-        _family_title(ax, summary, family, prefix=f"{'ab'[FAMILIES.index(family)]}  ")
-        ax.set_ylabel(
-            f"Gain over no text ({FAMILY_UNITS[family][1]}; higher = better)", fontsize=7.5
-        )
-    handles = [
-        Line2D([], [], color=line_colors[False], ls="--", lw=1.2, label="Released LoRA"),
-        Line2D([], [], color=line_colors[True], ls="-", lw=1.2, label="LoRA trained"),
-        Line2D(
-            [],
-            [],
-            ls="none",
-            marker="_",
-            ms=6,
-            mew=1.2,
-            color=style.MEDIAN_COLOR,
-            label="Median over datasets",
-        ),
-    ]
-    handles += [Line2D([], [], lw=0.9, label=label(rep), **kw) for rep, kw in references.items()]
-    fig.legend(handles=handles, loc="outside lower center", ncol=3, frameon=False, fontsize=7)
-    caption = (
-        "experiment2 2 × 2 design on the joint question: x = pointer head released or trained, line = LoRA adapter "
-        "released (dashed) or trained (solid); the four labelled points are zero-shot (B1 Strands joint arm), "
-        "head only, LoRA only and LoRA + head (cross-fitted, three parts per outer training fold). Point: "
-        "equal-dataset mean of the per-dataset mean over the seven predictors of the five-fold gain over the "
-        f"no-text baseline, with its {CI_TEXT}; short dark bar beside it: median over datasets. Horizontal "
-        "lines: TAR E5-small (per-column PCA32 solid, joint PCA64 dashed) and the label-trained classifier on "
-        f"E5-small (joint, dash-dot), same aggregation. {RAW_TEXT[0].upper() + RAW_TEXT[1:]}; n per panel in its "
-        "title."
-    )
-    yield fig, name, caption
-
-
-def c2_context(summary, *, name):
-    """Each experiment2 cell minus each label-using reference: a cell x reference matrix per task family."""
-    if summary is None or summary.empty:
-        return
-    mean = summary[summary.model_id.eq(PREDICTOR_MEAN)]
-    context = [*TAR, *PROBES]
-    cells = list(CELLS)
-    found = [f"{c}_vs_{r.split('/')[0]}/{r}" for c in cells for r in context]
-    if not set(found) & set(mean.representation):
-        return
-    columns = {
-        TAR[0]: "TAR\nper col. 32",
-        TAR[1]: "TAR\njoint 64",
-        PROBES[0]: "Classifier\nE5-small",
-        PROBES[1]: "Classifier\nE5-large",
-        PROBES[2]: "Classifier\nQwen3-Emb",
-    }
-    fig, axes = plt.subplots(1, 2, figsize=(style.WIDTH_FULL, 2.9), layout="constrained")
-    for ax, family in zip(axes, FAMILIES):
-        data = mean[mean.task_family.eq(family)].set_index("representation")
-        values = np.full((len(cells), len(context)), np.nan)
-        for i, cell in enumerate(cells):
-            for j, ref in enumerate(context):
-                key = f"{cell}_vs_{ref.split('/')[0]}/{ref}"
-                if key in data.index:
-                    row = data.loc[key]
-                    values[i, j] = row.mean_raw_gain
-        limit = np.nanmax(np.abs(values)) if np.isfinite(values).any() else 1.0
-        image = ax.imshow(
-            np.ma.masked_invalid(values),
-            cmap=MAP_CMAP,
-            norm=TwoSlopeNorm(0, -limit, limit),
-            aspect="auto",
-        )
-        for i in range(len(cells)):
-            for j in range(len(context)):
-                if not np.isfinite(values[i, j]):
-                    ax.text(
-                        j, i, "–", ha="center", va="center", fontsize=7, color=style.MEDIAN_COLOR
-                    )
-                    continue
-                dark = abs(values[i, j]) > 0.6 * limit
-                ax.text(
-                    j,
-                    i,
-                    f"{values[i, j]:+.3f}",
-                    ha="center",
-                    va="center",
-                    fontsize=MAP_FONT,
-                    color="white" if dark else "black",
-                )
-        ax.set_xticks(range(len(context)), [columns[c] for c in context], fontsize=7)
-        ax.set_yticks(range(len(cells)), [CELL_LABELS[c] for c in cells], fontsize=7)
-        for tick, cell in zip(ax.get_yticklabels(), cells):
-            tick.set_color(CELL_COLORS[cell] if cell != "lora_only" else STRANDS_COLORS["head"])
-        for tick, ref in zip(ax.get_xticklabels(), context):
-            tick.set_color(rung_color(ref))
-        ax.tick_params(length=0)
-        ax.spines[:].set_visible(False)
-        ax.xaxis.tick_top()
-        _family_title(ax, summary, family, prefix=f"{'ab'[FAMILIES.index(family)]}  ")
-        bar = fig.colorbar(
-            image, ax=ax, orientation="horizontal", fraction=0.07, pad=0.03, aspect=30
-        )
-        bar.set_label(
-            f"Cell minus reference ({FAMILY_UNITS[family][1]}; > 0 = Strands better)", fontsize=7
-        )
-        bar.ax.tick_params(labelsize=7)
-    caption = (
-        "Each experiment2 cell (rows: zero-shot, head only, LoRA only, LoRA + head) minus each label-using reference "
-        "(columns: TAR E5-small with per-column PCA32 or joint PCA64, and the B3 label-trained classifier on the "
-        "joint request with E5-small, E5-large or Qwen3-Emb-0.6B). Value and colour: equal-dataset mean over "
-        "datasets of the per-dataset mean over the seven predictors of the fold-paired difference (five-fold "
-        "mean, headline metric, positive favours Strands). Comparisons are exploratory. "
-        f"{RAW_TEXT[0].upper() + RAW_TEXT[1:]}. Colour scales are symmetric per panel. "
-        "'–' = not in the export. The notebook reports per-predictor values and pointwise 95% intervals."
-    )
-    yield fig, name, caption
-
-
-def c2_datasets(gains, *, name, names=None):
-    """Per dataset: segments from zero-shot to each trained cell, beside TAR and the classifier."""
-    if gains is None or gains.empty:
-        return
-    data = gains[gains.model_id.eq(PREDICTOR_MEAN)]
-    if not set(CELLS.values()) & set(data.representation):
-        return
-    data = data.set_index(["dataset_id", "representation"]).raw_gain
-    tasks = gains[["dataset_id", "task_type"]].drop_duplicates()
-    fig, axes = plt.subplots(1, 2, figsize=(style.WIDTH_FULL, 4.4), layout="constrained")
-    offsets = dict(zip(TRAINED, (-0.26, 0.0, 0.26)))
-    for ax, family in zip(axes, FAMILIES):
-        part = layout.ordered(tasks[tasks.task_type.map(_family_of).eq(family)])
-        name_, unit = FAMILY_UNITS[family]
-        ax.set_title(
-            f"{'ab'[FAMILIES.index(family)]}  {name_} ({unit}, {len(part)} datasets)", fontsize=8
-        )
-        if part.empty:
-            _no_data(ax)
-            ax.set_yticks([])
-            continue
-        for i, dataset in enumerate(part.dataset_id):
-            zero = data.get((dataset, ZERO_SHOT), np.nan)
-            for cell, offset in offsets.items():
-                value = data.get((dataset, CELLS[cell]), np.nan)
-                if np.isfinite(zero) and np.isfinite(value):
-                    ax.plot(
-                        [zero, value],
-                        [i + offset] * 2,
-                        color=CELL_COLORS[cell],
-                        lw=1.2,
-                        ls=SEGMENT_LINES[cell],
-                        zorder=3,
-                    )
-                    ax.plot(
-                        value,
-                        i + offset,
-                        ls="none",
-                        marker="o",
-                        ms=3.6,
-                        color=CELL_COLORS[cell],
-                        mec="black",
-                        mew=0.4,
-                        zorder=4,
-                    )
-            if np.isfinite(zero):
-                ax.plot(
-                    [zero, zero],
-                    [i - 0.38, i + 0.38],
-                    color=STRANDS_COLORS["zero_shot"],
-                    lw=1.6,
-                    solid_capstyle="butt",
-                    zorder=3,
-                )
-            for rep, marker, color in (
-                (TAR[0], "x", style.TAR_COLOR),
-                (PROBES[0], "+", style.PROBE_COLOR),
-            ):
-                value = data.get((dataset, rep), np.nan)
-                if np.isfinite(value):
-                    ax.plot(
-                        value, i, ls="none", marker=marker, ms=5, mew=1.2, color=color, zorder=5
-                    )
-        ax.axvline(0, color=style.MEDIAN_COLOR, lw=0.6, zorder=0)
-        layout.light_grid(ax)
-        layout.dataset_axis(
-            ax, [dataset_label(d, names) for d in part.dataset_id], list(part.task_type), fontsize=7
-        )
-        ax.set_xlabel(f"Gain over no text ({unit}; higher = better)", fontsize=7.5)
-        ax.tick_params(axis="x", labelsize=7)
-    handles = [
-        Line2D(
-            [], [], color=STRANDS_COLORS["zero_shot"], lw=1.6, label="Zero-shot (B1, vertical bar)"
-        )
-    ]
-    handles += [
-        Line2D(
-            [],
-            [],
-            color=CELL_COLORS[c],
-            lw=1.2,
-            ls=SEGMENT_LINES[c],
-            marker="o",
-            ms=3.6,
-            mec="black",
-            mew=0.4,
-            label=f"{CELL_LABELS[c]} (dot)",
-        )
-        for c in TRAINED
-    ]
-    handles += [
-        Line2D(
-            [], [], ls="none", marker="x", ms=5, mew=1.2, color=style.TAR_COLOR, label=label(TAR[0])
-        ),
-        Line2D(
-            [],
-            [],
-            ls="none",
-            marker="+",
-            ms=5,
-            mew=1.2,
-            color=style.PROBE_COLOR,
-            label=label(PROBES[0]),
-        ),
-    ]
-    fig.legend(handles=handles, loc="outside lower center", ncol=3, frameon=False, fontsize=7)
-    caption = (
-        "One row per dataset (grouped by task; label colour = binary, multiclass or regression): gain over the "
-        "no-text baseline of zero-shot Strands (B1 joint arm; vertical bar) and segments from it to the three "
-        "trained experiment2 cells (dots; one sub-row each: head only dashed, LoRA only, LoRA + head), with TAR E5-small "
-        "(per-column PCA32, ×) and the label-trained classifier on E5-small (joint, +). Each value is the mean "
-        "over the seven predictors of the five-fold mean gain; segment length is what training on labels adds "
-        "on that dataset. "
-        f"{RAW_TEXT[0].upper() + RAW_TEXT[1:]}."
-    )
-    yield fig, name, caption
-
-
-# ---------------------------------------------------------------------- synthesis
-
-
-def _cohort_bands(cohort):
-    """{family: (min, median, max)} of the cohort's per-model mean raw gains."""
-    if cohort is None or cohort.empty:
-        return None
-    bands = {}
-    for family in FAMILIES:
-        values = cohort[cohort.task_family.eq(family)].mean_raw_gain.dropna()
-        if len(values):
-            bands[family] = (values.min(), values.median(), values.max())
-    return bands or None
-
-
-def strands_ladder(summary, *, name, gpu_hours=None, cohort=None):
-    """synthesis: from zero-shot probabilities to label-trained Strands, beside TAR and the
-    label-trained classifier and (when B1 is verified) the zero-shot decision-model cohort; raw
-    gain per task family; training GPU hours in the margin."""
-    rows = [ZERO_SHOT, HIDDEN, *(CELLS[c] for c in TRAINED)]
-    if summary is None or summary.empty or not _present(summary, rows):
-        return
-    colors = {r: rung_color(r) for group in RUNG_GROUPS for r in group[1]}
-    annotations = {ZERO_SHOT: "no training", HIDDEN: "no training"}
-    for cell in TRAINED:
-        hours = (gpu_hours or {}).get(cell)
-        annotations[CELLS[cell]] = f"{hours:,.1f}" if hours is not None else "not in export"
-    labels = {
-        ZERO_SHOT: "Zero-shot probabilities (B1)",
-        HIDDEN: "<answer> L24 hidden vector (experiment1)",
-        **{CELLS[c]: f"{CELL_LABELS[c]} (experiment2)" for c in TRAINED},
-    }
-    bands = _cohort_bands(cohort)
-    n_models = int(cohort.provider.nunique()) if bands else 0
-    cohort_text = (
-        f" Grey band and dashed line: range and median over the {n_models} zero-shot decision models of the "
-        "B1 export (joint view, same datasets, folds, predictors and aggregation), for context only."
-        if bands
-        else ""
-    )
-    yield from family_forest(
-        summary,
-        [],
-        groups=RUNG_GROUPS,
-        colors=colors,
-        labels=labels,
-        name=name,
-        xlabel="Gain over no text ({unit}; higher = better)",
-        annotations=annotations,
-        annotation_title="Training GPU-h",
-        bands=bands,
-        band_labels=(f"B1 cohort range ({n_models} models)", "B1 cohort median"),
-        caption=_forest_caption(
-            "Strands from zero-shot to label-trained, joint question: its own probabilities (B1 arm), the "
-            "label-free <answer> layer-24 hidden vector (experiment1, PCA64), and the cross-fitted head-only, "
-            "LoRA-only and LoRA + head cells (experiment2), beside TAR E5-small (per-column PCA32, joint PCA64) and "
-            "the label-trained classifier on E5-small (joint). Right margin: total measured GPU hours "
-            "of the cell's cross-fitted training fits (sum over datasets, folds and parts; feature "
-            "extraction excluded)"
-        )
-        + cohort_text,
-    )
-
-
-def render(save, generator):
-    """Save (PDF + caption), display and close every figure of a generator."""
-    from decisionlift.reporting.notebook_display import display_local
-
-    for fig, name, caption in generator:
-        save(fig, name, caption=caption)
-        display_local(fig)
-        plt.close(fig)
-
-
-def strands_normalized_ladder(summary, *, name):
-    """synthesis: the Strands ladder on the MulTaBench-style normalised score (all datasets)."""
-
-    rows = ["baseline", ZERO_SHOT, HIDDEN, *(CELLS[c] for c in TRAINED), *TAR, PROBES[0]]
-    if summary is None or summary.empty or not _present(summary, rows[1:]):
-        return
-    colors = {r: rung_color(r) for r in rows}
-    labels = {
-        "baseline": "No text (same predictor)",
-        ZERO_SHOT: "Zero-shot probabilities (B1)",
-        HIDDEN: "<answer> L24 hidden vector (experiment1)",
-        **{CELLS[c]: f"{CELL_LABELS[c]} (experiment2)" for c in TRAINED},
-        **{r: label(r) for r in (*TAR, PROBES[0])},
-    }
-    data = summary[summary.task_family.eq("all")]
-    fig, ax = plt.subplots(figsize=(style.WIDTH_FULL, 3.65), layout="constrained")
-    for y, row in enumerate(rows):
-        block = data[data.representation.eq(row)]
-        for j, model in enumerate(PREDICTORS):
-            entry = block[block.model_id.eq(model)]
-            if entry.empty:
-                continue
-            point = entry.iloc[0]
-            offset = y + (j - 3) * 0.103
-            ax.hlines(
-                offset,
-                point.normalized_ci_low,
-                point.normalized_ci_high,
-                color=colors[row],
-                lw=0.65,
-            )
-            ax.plot(
-                point.mean_normalized_score,
-                offset,
-                marker=PREDICTOR_MARKERS[model],
-                ms=3,
-                color=colors[row],
-            )
-    ax.set_yticks(range(len(rows)), [labels[row] for row in rows])
-    ax.invert_yaxis()
-    ax.set(xlim=(0, 1), xlabel="Mean normalised score")
-    ax.grid(axis="x", alpha=0.25)
-    fig.legend(
-        handles=_predictor_handles(PREDICTORS), loc="outside lower center", ncol=4, frameon=False
-    )
-    yield (
-        fig,
-        name,
-        (
-            "Mean normalised headline scores on common dataset folds. Marks distinguish predictors. "
-            "Lines show 95% dataset bootstrap intervals. Within each fold, the lowest and highest "
-            "scores define zero and one after clipping negative R² to zero. Tied folds are excluded."
-        ),
-    )
-
-
-def _map_axes(ax, values, *, limit, outline=None, fmt="{:.0f}"):
-    image = ax.imshow(
-        np.ma.masked_invalid(values),
-        cmap=MAP_CMAP,
-        norm=TwoSlopeNorm(0, -limit, limit),
-        aspect="auto",
-    )
-    for (i, j), value in np.ndenumerate(values):
-        if not np.isfinite(value):
-            ax.text(
-                j, i, "–", ha="center", va="center", fontsize=MAP_FONT, color=style.MEDIAN_COLOR
-            )
-            continue
-        dark = abs(value) > 0.62 * limit
-        ax.text(
-            j,
-            i,
-            fmt.format(value),
-            ha="center",
-            va="center",
-            fontsize=MAP_FONT,
-            color="white" if dark else "black",
-        )
-    for i, j in outline or ():
-        ax.add_patch(
-            Rectangle((j - 0.5, i - 0.5), 1, 1, fill=False, lw=1.0, ec=BEST_EDGE, zorder=5)
-        )
+            sign = "≥" if check in AT_LEAST else "≤"
+            ax.text(len(names) + 0.08, i + 0.5, f"{sign} {limit:g}", va="center", fontsize=6.5)
+    ax.set_xlim(0, len(names) + 0.6)
+    ax.set_ylim(len(CHECKS), 0)
+    ax.set_xticks(np.arange(len(names)) + 0.5, [analysis.models()[m] for m in names], fontsize=7)
+    ax.set_yticks(np.arange(len(CHECKS)) + 0.5, CHECKS.values())
+    ax.xaxis.tick_top()
     ax.tick_params(length=0)
     ax.spines[:].set_visible(False)
-    return image
-
-
-def strands_dataset_map(matrix, *, name, names=None):
-    """synthesis: dataset x ladder rung heatmap of the predictor-mean headroom share (%)."""
-    if matrix is None or matrix.empty:
-        return
-    rungs = [r for _, group in RUNG_GROUPS for r in group if r in matrix.columns]
-    if not set(rungs) & {ZERO_SHOT, HIDDEN, *(CELLS[c] for c in TRAINED)}:
-        return
-    data = matrix[rungs] * 100
-    body = data.to_numpy(float)
-    summary_rows = np.vstack([np.nanmean(body, axis=0), np.nanmedian(body, axis=0)])
-    values = np.vstack([body, summary_rows])
-    finite = np.abs(values[np.isfinite(values)])
-    limit = float(np.quantile(finite, 0.98)) if finite.size else 1.0
-    best = [(i, int(np.nanargmax(row))) for i, row in enumerate(body) if np.isfinite(row).any()]
-    fig, ax = plt.subplots(
-        figsize=(style.WIDTH_FULL, min(style.MAX_HEIGHT, 1.35 + 0.165 * len(values))),
-        layout="constrained",
-    )
-    image = _map_axes(ax, values, limit=limit, outline=best)
-    datasets = [d for d, _ in data.index]
-    tasks = [t for _, t in data.index]
-    ylabels = [dataset_label(d, names) for d in datasets] + ["Mean (equal datasets)", "Median"]
-    ax.set_yticks(range(len(values)), ylabels, fontsize=7)
-    for tick, task in zip(ax.get_yticklabels(), tasks):
-        tick.set_color(style.TASK_COLORS[task])
-    for tick in ax.get_yticklabels()[len(datasets) :]:
-        tick.set_fontweight("bold")
-    layout.task_rules(ax, tasks)
-    ax.axhline(len(datasets) - 0.5, color=style.MEDIAN_COLOR, lw=0.8)
-    ax.xaxis.tick_top()
-    ax.set_xticks(range(len(rungs)), [RUNG_SHORT[r] for r in rungs], fontsize=7)
-    for tick, rung in zip(ax.get_xticklabels(), rungs):
-        tick.set_color(rung_color(rung) if rung != CELLS["lora_only"] else STRANDS_COLORS["head"])
-    edge = 0
-    for title, group in RUNG_GROUPS:
-        present = [r for r in group if r in rungs]
-        if not present:
-            continue
-        if edge:
-            ax.axvline(edge - 0.5, color="white", lw=2.5)
-        ax.annotate(
-            title,
-            ((edge + edge + len(present) - 1) / 2, 1.0),
-            xycoords=("data", "axes fraction"),
-            xytext=(0, 24),
-            textcoords="offset points",
-            ha="center",
-            va="bottom",
-            fontsize=7,
-            fontweight="bold",
-            color=style.MEDIAN_COLOR,
-        )
-        edge += len(present)
-    bar = fig.colorbar(image, ax=ax, fraction=0.03, pad=0.01, extend="both")
-    bar.set_label("Headroom share (%; > 0 = better than no text)", fontsize=7)
-    bar.ax.tick_params(labelsize=7)
     caption = (
-        "Rows: datasets (grouped by task; label colour = binary, multiclass or regression) and, below the rule, "
-        "the equal-dataset mean and median over them; columns: the Strands ladder (zero-shot probabilities, "
-        "B1 joint arm; <answer> layer-24 hidden vector, experiment1 PCA64; the three cross-fitted experiment2 cells) and the "
-        "label-using references (TAR E5-small per-column PCA32 and joint PCA64; label-trained classifier on "
-        f"E5-small, joint). Value: per-dataset mean over the seven predictors of the headroom share in percent. "
-        f"{SHARE_TEXT}. Outlined: the highest column of each dataset row (descriptive). The diverging colour "
-        "scale is centred at zero and saturates at the 98th percentile of absolute values; '–' = not in the "
-        "exports."
+        "Checks on the real weights, one column per model, with the limit at the right. Gaps are "
+        "the largest difference in one option's probability. Orange cells miss their limit."
     )
-    yield fig, name, caption
+    return fig, "gate_checks", caption
 
 
-def position_layer_map(pooled, *, name):
-    """synthesis: pooled headroom share (all datasets) of every experiment1 arm, view x position/layer."""
-    if pooled is None or pooled.empty:
-        return
-    mean = pooled[pooled.model_id.eq(PREDICTOR_MEAN)].set_index("representation")
-    columns = (
-        [("probabilities", None)]
-        + [(p, layer) for p in POSITIONS for layer in (12, 24)]
-        + [("plus", None)]
-    )
-
-    def arm(view, column):
-        position, layer = column
-        if position == "probabilities":
-            return f"decision/{view}/strands"
-        if position == "plus":
-            return f"hidden+decision/{view}/answer/L24/strands"
-        return f"hidden/{view}/{position}/L{layer}"
-
-    views = list(VIEW_LABELS)
-    if not any(arm(v, c) in mean.index for v in views for c in columns[1:-1]):
-        return
-    values = np.full((len(views), len(columns)), np.nan)
-    lows, highs, ns = values.copy(), values.copy(), set()
-    for i, view in enumerate(views):
-        for j, column in enumerate(columns):
-            key = arm(view, column)
-            if key in mean.index:
-                row = mean.loc[key]
-                values[i, j], lows[i, j], highs[i, j] = (
-                    100 * row.mean_headroom_share,
-                    100 * row.share_ci_low,
-                    100 * row.share_ci_high,
-                )
-                ns.add(int(row.headroom_datasets))
-    limit = float(np.nanmax(np.abs(np.r_[values.ravel(), lows.ravel(), highs.ravel()]))) or 1.0
-    fig, ax = plt.subplots(figsize=(style.WIDTH_FULL, 2.3), layout="constrained")
-    image = _map_axes(ax, values, limit=limit, fmt="{:.1f}")
-    for (i, j), low in np.ndenumerate(lows):
-        if np.isfinite(low):
-            dark = abs(values[i, j]) > 0.62 * limit
-            ax.text(
-                j,
-                i + 0.28,
-                f"[{low:.1f}, {highs[i, j]:.1f}]",
-                ha="center",
-                va="center",
-                fontsize=7,
-                color="white" if dark else style.MEDIAN_COLOR,
-            )
-    labels = ["B1"] + [f"L{layer}" for _, layer in columns[1:-1]] + ["L24+P"]
-    ax.xaxis.tick_top()
-    ax.set_xticks(range(len(columns)), labels, fontsize=7)
-    headers = [
-        (0, "Strands'\nprobabilities"),
-        *((1.5 + 2 * k, f"{POSITION_LABELS[p]}\n(hidden state)") for k, p in enumerate(POSITIONS)),
-        (7, "<answer> L24\n+ probabilities"),
-    ]
-    for x_, text in headers:
-        ax.annotate(
-            text,
-            (x_, 1.0),
-            xycoords=("data", "axes fraction"),
-            xytext=(0, 13),
-            textcoords="offset points",
-            ha="center",
-            va="bottom",
-            fontsize=7,
-            fontweight="bold",
-            color=STRANDS_COLORS["head"] if "hidden" in text else STRANDS_COLORS["zero_shot"],
-        )
-    ax.set_yticks(
-        range(len(views)), [VIEW_TITLES[v].replace(" (", "\n(") for v in views], fontsize=7
-    )
-    for edge in (0.5, 2.5, 4.5, 6.5):
-        ax.axvline(edge, color="white", lw=2.5)
-    ax.axhline(0.5, color="white", lw=2.5)
-    bar = fig.colorbar(image, ax=ax, fraction=0.03, pad=0.01)
-    bar.set_label("Headroom share (%)", fontsize=7)
-    bar.ax.tick_params(labelsize=7)
-    n = "/".join(str(v) for v in sorted(ns))
+def competence(solved, limit):
+    """On which controlled tasks is there a decision to follow?"""
+    names, tasks = _names(solved), list(dict.fromkeys(solved["task"]))
+    fig, axes = _panels(names, height=2.1)
+    for ax, model in zip(axes[0], names):
+        part = solved[solved["model"] == model].set_index("task")["share"]
+        good = part >= limit
+        y = np.arange(len(tasks))
+        colours = [OWN if good[t] else "white" for t in tasks]
+        ax.hlines(y, 0, part[tasks], color=LIGHT, lw=1.2, zorder=1)
+        ax.scatter(part[tasks], y, s=26, c=colours, edgecolors=OWN, lw=1, zorder=2)
+        ax.axvline(limit, color=GREY, lw=0.8, ls="--")
+        ax.set(xlim=(0, 1.05), xlabel="share solved", yticks=y, yticklabels=tasks)
+        ax.set_xticks([0, 0.5, 1], ["0", ".5", "1"])
+        ax.set_ylim(len(tasks) - 0.5, -0.5)
     caption = (
-        "Pooled over all task families: for each view (rows) and each experiment1 arm (columns: Strands' own "
-        "probabilities of that view, B1 arm; the hidden state at the end of the state text, the end of the "
-        "question and the <answer> token, each at layers 12 and 24; and the <answer> layer-24 vector together "
-        "with the probabilities, L24+P), the equal-dataset mean over "
-        f"{n} datasets of the per-dataset mean over the seven predictors of the headroom share in percent, with "
-        f"its {CI_TEXT} in brackets. {SHARE_TEXT}. Diverging colour scale centred at zero."
+        "Share of controlled items answered correctly. For the first four tasks both prompts of a "
+        "pair must be right. Dashed line: the share below which a task is left out for a model "
+        "(open markers)."
     )
-    yield fig, name, caption
+    return fig, "controlled_competence", caption
 
 
-def label_gain_scatter(increments, *, name, names=None):
-    """Synthesis of paired differences in predictive performance. Per dataset,
-    (a) head-only minus zero-shot against hidden vector minus zero-shot; (b) LoRA + head minus
-    zero-shot against head-only minus zero-shot; headroom-share percentage points."""
-    if increments is None or increments.empty:
-        return
-    panels = (
-        (
-            "hidden_vs_zero",
-            "head_vs_zero",
-            "a  Hidden-state and head-only gains",
-            "<answer> L24 vector − zero-shot (pp)",
-            "Head only − zero-shot (pp)",
-        ),
-        (
-            "head_vs_zero",
-            "lora_head_vs_zero",
-            "b  Combined and head-only gains",
-            "Head only − zero-shot (pp)",
-            "LoRA + head − zero-shot (pp)",
-        ),
+def coverage(table):
+    """What does the row plan keep, and how long are the prompts?"""
+    table = table.sort_values(["kind", "dataset"]).reset_index(drop=True)
+    y = np.arange(len(table))
+    refused = table[["no text", "control token in text", "too long"]].sum(axis=1)
+    fig, axes = plt.subplots(1, 2, figsize=(style.WIDTH_FULL, 3.6), sharey=True)
+    tokens = table[[c for c in table if c.startswith("median_tokens_")]]
+    axes[0].hlines(y, tokens.min(axis=1), tokens.max(axis=1), color=LIGHT, lw=3)
+    axes[0].scatter(tokens.median(axis=1), y, s=16, color=OWN, zorder=3)
+    axes[0].set(xlabel="median prompt tokens (bar: range over models)")
+    axes[0].set_xlim(left=0)
+    axes[1].barh(y, 100 * refused / table["inspected"], color=GREY, height=0.6)
+    axes[1].set(xlabel="rows refused, % of rows inspected")
+    names = table["dataset"].str.replace("_TEXT_", " ").str.replace("_", " ").str.lower()
+    axes[0].set_yticks(y, names, fontsize=6.5)
+    axes[0].invert_yaxis()
+    caption = (
+        "Prompt length and refused rows per dataset. A row is refused when it has no text, spells "
+        "a control token, or exceeds the token limit under any of the eight prompt layouts."
     )
-    usable = [p for p in panels if increments[[p[0], p[1]]].notna().all(axis=1).any()]
-    if not usable:
-        return
-    fig, axes = plt.subplots(1, 2, figsize=(style.WIDTH_FULL, 3.3), layout="constrained")
-    for ax, (xcol, ycol, title, xlabel, ylabel) in zip(axes, panels):
-        data = increments.dropna(subset=[xcol, ycol])
+    return fig, "row_coverage", caption
+
+
+# --------------------------------------------------------------------------- experiment 1
+def depth_curves(curves, ladder):
+    """At which depth is the model's answer there, and at which depth is the truth?"""
+    names = _names(curves)
+    fig, axes = _panels(names, rows=2, height=1.18)
+    budget = ladder["budget"].max()
+    for j, model in enumerate(names):
+        top, low = axes[0, j], axes[1, j]
+        pick = lambda column, twin=False, model=model: (  # noqa: E731
+            analysis.curve_summary(curves[curves["model"] == model], column, twin=twin)
+        )
+        _band(top, pick("raw_agreement"), OWN, "own readout, applied early", ls=":", lw=1.1)
+        _band(top, pick("aligned_agreement"), OWN, "own readout after a label-free map")
+        _band(top, pick("words_agreement"), GREY, "words predict the model's answer", ls="--", lw=1)
+        _band(low, pick("probe_skill"), FOUND, "label-fitted probe, readout tokens")
+        _band(low, pick("state_skill"), SECOND, "same probe, end of the text")
+        _band(low, pick("probe_skill", twin=True), GREY, "same probe, untuned parent", ls="--")
+        part = ladder[(ladder["model"] == model) & ~ladder["twin"] & (ladder["budget"] == budget)]
+        level = analysis.by_dataset(part[part["method"] == "calibrated"], "skill").mean()
+        low.axhline(level, color=OWN, lw=1, label="own answer, calibrated")
+        for ax in (top, low):
+            _zero(ax)
+        _depth_axis(top, model, label=False)
+        _depth_axis(low, model)
+        top.set_ylim(-0.25, 1.02)
+    _left(axes, 0, "agreement with\nfinal answer")
+    _left(axes, 1, "skill on\nthe truth")
+    _legend(fig, axes, 3)
+    caption = (
+        "Reading released models at 17 depths, mean over 18 datasets with 95% dataset "
+        "intervals. Top: chance-corrected agreement with the model's own final answer. Bottom: "
+        "skill of linear probes fitted on about 800 labels, one minus log loss relative to label "
+        "frequencies. Probes at the readout tokens see the decision token, and also the option "
+        "tokens for models with a pointer or candidate readout."
+    )
+    return fig, "depth_curves", caption
+
+
+def _marker(ax, summary, model):
+    row = summary[summary["model"] == model]
+    if len(row) and pd.notna(row["handoff"].iloc[0]):
+        row = row.iloc[0]
+        ax.axvspan(row["low"], row["high"], color=LIGHT, alpha=0.6, lw=0, zorder=0)
+        ax.axvline(row["handoff"], color=INK, lw=0.9, zorder=1)
+
+
+def handoff_curves(bridge, recoveries, summary):
+    """Where do the states that the readout reads start to carry the answer?"""
+    names = _names(summary)
+    fig, axes = _panels(names, height=2.4)
+    real = analysis.bridge_curves(bridge[~bridge["twin"]])
+    for ax, model in zip(axes[0], names):
+        _marker(ax, summary, model)
+        part = real[real["model"] == model]
+        rows = [
+            analysis.summarize(v["recovery"].to_numpy(), depth=d)
+            for d, v in part.groupby("depth", sort=False)
+        ]
+        _band(ax, pd.DataFrame(rows), OWN, "real rows: swap the states the readout reads")
+        both = bridge[(bridge["model"] == model) & ~bridge["twin"]]
+        if both["site"].nunique() > 1:
+            alone = both[both["site"] == "decision"].assign(site="readout")
+            curve = analysis.bridge_curves(alone).groupby("depth")["recovery"].mean()
+            ax.plot(curve.index, curve, color=OWN, lw=1.2, ls=":",
+                    label="real rows: swap the decision token only")  # fmt: skip
+        for site, colour, label in (
+            ("readout", FOUND, "controlled pairs: same swap"),
+            ("rest", SECOND, "controlled pairs: swap everything else"),
+            ("neutral", GREY, "controlled pairs: neutral donor"),
+        ):
+            curve = recoveries[(recoveries["model"] == model) & (recoveries["site"] == site)]
+            curve = curve.groupby("depth")["recovery"].mean()
+            style_ = {"ls": "--", "lw": 1} if site == "neutral" else {"lw": 1.4}
+            ax.plot(curve.index, curve, color=colour, label=label, **style_)
+        ax.axhline(0.5, color=LIGHT, lw=0.7, zorder=0)
+        _depth_axis(ax, model)
+        ax.set_ylim(-0.15, 1.15)
+    _left(axes, 0, "share of the\ndonor's answer")
+    _legend(fig, axes, 2)
+    caption = (
+        "Share of the answer that moves when states are copied from another run at one depth. "
+        "Zero keeps the original logit difference and one gives the donor's. Vertical line and "
+        "band: median hand-off depth over datasets on real rows, with a 95% dataset interval. Pointer "
+        "and candidate readouts also read option tokens, so for them swapping the decision token alone "
+        "is shown too. In Gemma's last 18 layers, swapping everything else cannot act by design."
+    )
+    return fig, "handoff_curves", caption
+
+
+def _shares(summary):
+    """Hand-offs and their intervals as shares of each model's own depth."""
+    columns = ["handoff", "low", "high"]
+    return summary.assign(**{c: analysis.share_of_network(summary, c) for c in columns})
+
+
+def handoff_depths(per_dataset, summary, controlled):
+    """How stable is the hand-off depth over datasets and tasks?"""
+    names = _names(summary)
+    summary = _shares(summary)
+    fig, ax = plt.subplots(figsize=(style.WIDTH_FULL, 3.4))
+    for i, model in enumerate(names):
+        part = per_dataset[(per_dataset["model"] == model) & ~per_dataset["twin"]]
+        values = analysis.share_of_network(part).dropna().sort_values().to_numpy()
+        ax.scatter(
+            values, i + _spread(len(values), 0.42), s=9, color=OWN, alpha=0.45, lw=0,
+            label="real rows, one dataset" if i == 0 else None,
+        )  # fmt: skip
+        row = summary.set_index("model").loc[model]
+        ax.plot([row["low"], row["high"]], [i, i], color=OWN, lw=2.4, solid_capstyle="round")
+        ax.scatter(
+            row["handoff"], i, s=42, color=OWN, edgecolor="white", zorder=3,
+            label="median and 95% interval" if i == 0 else None,
+        )  # fmt: skip
+        found = analysis.share_of_network(controlled[controlled["model"] == model]).dropna()
+        ax.scatter(
+            found, np.full(len(found), i + 0.33), marker="D", s=16, color=FOUND,
+            label="controlled task" if i == 0 else None,
+        )  # fmt: skip
+    ax.set_yticks(range(len(names)), [analysis.models()[m] for m in names], fontsize=8)
+    ax.invert_yaxis()
+    _share_axis(ax)
+    ax.grid(axis="x")
+    _legend(fig, [ax], 3)
+    caption = (
+        "Hand-off depth, the first depth at which the states read by the readout carry half of "
+        "the donor's answer. Each blue dot is one dataset with both replicates pooled."
+    )
+    return fig, "handoff_depths", caption
+
+
+def site_maps(recoveries):
+    """Which tokens carry the answer at which depth?"""
+    names = _names(recoveries)
+    sites = [s for s in SITES if s in set(recoveries["site"])]
+    fig, axes = _panels(names, height=2.3)
+    for ax, model in zip(axes[0], names):
+        part = recoveries[recoveries["model"] == model]
+        depths = np.sort(part["depth"].unique())
+        grid = part.groupby(["site", "depth"])["recovery"].mean().unstack()
+        grid = grid.reindex(index=sites, columns=depths).to_numpy()
+        # The depths are equal steps rounded to whole layers.
+        half = depths[-1] / (len(depths) - 1) / 2
+        extent = (-half, depths[-1] + half, len(sites) - 0.5, -0.5)
+        image = ax.imshow(
+            np.ma.masked_invalid(grid), cmap=SHARE, vmin=0, vmax=1, aspect="auto", extent=extent
+        )
+        ax.set_facecolor("#EEF0F2")
+        ax.set_xticks([0, depths[-1] // 2, depths[-1]])
+        ax.set_yticks(range(len(sites)), [SITES[s] for s in sites])
+        ax.set_xlabel("layers passed")
+    fig.colorbar(image, ax=axes, shrink=0.8, pad=0.01, label="share restored")
+    caption = (
+        "Controlled pairs: share of the answer restored by copying clean states into the changed "
+        "run at one site and depth, averaged over the tasks a model can do. Grey: the site has no "
+        "token in that prompt layout. The neutral donor differs in an irrelevant fact only."
+    )
+    return fig, "patch_sites", caption
+
+
+def binding(shares):
+    """Does the decision token carry a meaning or a place in the list?"""
+    names = _names(shares)
+    fig, axes = _panels(names, height=2.0)
+    for ax, model in zip(axes[0], names):
+        part = shares[shares["model"] == model].sort_values("depth")
+        for column, colour, label in (
+            ("base", GREY, "no effect"),
+            ("meaning", OWN, "donor's meaning"),
+            ("slot", FOUND, "donor's place in the list"),
+        ):
+            ax.plot(part["depth"], part[column], color=colour, lw=1.5, label=label)
+        _depth_axis(ax, model)
+        ax.set_ylim(-0.02, 1.02)
+    _left(axes, 0, "share of pairs")
+    _legend(fig, axes, 3)
+    caption = (
+        "Winning option after the decision token's state is replaced by one from a run whose "
+        "options are rotated and re-keyed, so meaning and place point to different options. Only "
+        "pairs that the model solves in both runs. Rev scores options one by one and has no list."
+    )
+    return fig, "meaning_or_place", caption
+
+
+def frozen_ladder(ladder):
+    """How much does a better readout of the frozen network gain, and do words alone suffice?"""
+    methods = {
+        "native": ("published", OWN),
+        "calibrated": ("calibrated", OWN),
+        "readout": ("new linear readout", FOUND),
+        "frozen": ("best frozen readout", FOUND),
+        "text": ("words alone", GREY),
+    }
+    names = _names(ladder)
+    fig, axes = _panels(names, height=2.5)
+    budgets = sorted(ladder["budget"].unique())
+    for ax, model in zip(axes[0], names):
+        part = ladder[(ladder["model"] == model) & ~ladder["twin"]]
+        for i, (method, (_, colour)) in enumerate(methods.items()):
+            for shift, budget in zip((0.18, -0.18), budgets):
+                found = part[(part["method"] == method) & (part["budget"] == budget)]
+                values = analysis.by_dataset(found, "skill")
+                row = analysis.summarize(values)
+                y, full = i + shift, budget == budgets[-1]
+                ax.plot([row["low"], row["high"]], [y, y], color=colour, lw=1.6, alpha=0.6)
+                ax.scatter(
+                    row["mean"], y, s=22, zorder=3, lw=1.1, edgecolor=colour,
+                    color=colour if full else "white",
+                )  # fmt: skip
+        _zero(ax, "x")
+        ax.set_yticks(range(len(methods)), [v[0] for v in methods.values()])
+        ax.set_xlabel("skill")
+    axes[0, 0].invert_yaxis()
+    for budget, face in zip(budgets, ("white", INK)):
+        axes[0, 0].scatter([], [], s=22, color=face, edgecolor=INK, label=f"{budget} labels")
+    _legend(fig, axes, 2)
+    caption = (
+        "Skill on held-out rows without changing the network, mean over 18 datasets with 95% "
+        "dataset intervals. The best frozen readout is chosen on validation rows among a new "
+        "linear readout, an earlier depth, the end of the text, a tuned publisher head and a two-layer "
+        "network. The published answer uses no labels, so its two markers differ only in the "
+        "reference. For H2O it is the network's own letter probabilities, without the product's "
+        "later calibration."
+    )
+    return fig, "frozen_ladder", caption
+
+
+def reach_and_handoff(reach, summary):
+    """Is the answer available before the readout tokens carry it?"""
+    names = _names(summary)
+    summary = _shares(summary)
+    reach = reach.assign(reach=analysis.share_of_network(reach, "reach"))
+    fig, ax = plt.subplots(figsize=(style.WIDTH_FULL, 3.2))
+    for i, model in enumerate(names):
+        row = summary.set_index("model").loc[model]
+        for key, colour, mark, label in (
+            ("state_skill", SECOND, "s", "truth readable at the end of the text"),
+            ("probe_skill", FOUND, "o", "truth readable at the readout tokens"),
+            ("aligned_agreement", OWN, "o", "own answer readable at the readout tokens"),
+        ):
+            part = reach[(reach["curve"] == key) & (reach["model"] == model)]
+            values = analysis.by_dataset(part.dropna(subset=["reach"]), "reach")
+            if len(values):
+                ax.scatter(
+                    values.median(), i, s=34, marker=mark, color=colour, edgecolor="white",
+                    zorder=3, label=label if i == 0 else None,
+                )  # fmt: skip
+        ax.scatter(
+            row["handoff"], i, s=90, marker="|", color=INK, lw=2, zorder=4,
+            label="hand-off" if i == 0 else None,
+        )  # fmt: skip
+    ax.set_yticks(range(len(names)), [analysis.models()[m] for m in names], fontsize=8)
+    ax.invert_yaxis()
+    ax.grid(axis="both")
+    _share_axis(ax)
+    _legend(fig, [ax], 2)
+    caption = (
+        "Median over datasets of the first depth at which each curve reaches 90% of its "
+        "highest value, beside the hand-off depth from swapped states."
+    )
+    return fig, "reach_and_handoff", caption
+
+
+# --------------------------------------------------------------------------- experiment 2
+def effects(first, second, table, smallest):
+    """The confirmatory and the exploratory contrast, one dot per dataset."""
+    fig, axes = plt.subplots(1, 2, figsize=(style.WIDTH_FULL, 2.6))
+    titles = (
+        "H1  adapted network − best frozen readout",
+        "H2 (exploratory)  drop in gain at the own hand-off",
+    )
+    kind = analysis.kinds()
+    marks = {"yes or no": "o", "choice": "s", "score": "^"}
+    rows = table.set_index("hypothesis")
+    for ax, values, title, key in zip(axes, (first, second), titles, ("H1", "H2")):
         ax.set_title(title, fontsize=8)
-        if data.empty:
-            _no_data(ax)
-            continue
-        x, y = 100 * data[xcol].to_numpy(float), 100 * data[ycol].to_numpy(float)
-        low, high = min(x.min(), y.min(), 0), max(x.max(), y.max(), 0)
-        pad = 0.08 * (high - low or 1)
-        lims = (low - pad, high + pad)
-        ax.fill_between(
-            lims, lims, [lims[1]] * 2, color=STRANDS_COLORS["lora"], alpha=0.12, lw=0, zorder=0
-        )
-        ax.plot(lims, lims, color=style.MEDIAN_COLOR, lw=0.7, ls="--", zorder=1)
-        ax.axhline(0, color=style.GRID_COLOR, lw=0.7, zorder=0)
-        ax.axvline(0, color=style.GRID_COLOR, lw=0.7, zorder=0)
-        for task, part in data.groupby("task_type"):
-            ax.scatter(
-                100 * part[xcol],
-                100 * part[ycol],
-                s=20,
-                color=style.TASK_COLORS[task],
-                edgecolors="white",
-                linewidths=0.4,
-                zorder=3,
-            )
-        extreme = np.argsort(-np.abs(y - x))[:2]
-        for k in extreme:
-            ax.annotate(
-                dataset_label(data.dataset_id.iloc[k], names),
-                (x[k], y[k]),
-                xytext=(3, 3),
-                textcoords="offset points",
-                fontsize=7,
-                color=style.MEDIAN_COLOR,
-            )
-        above = int((y > x).sum())
-        ax.text(
-            0.97,
-            0.03,
-            f"above identity: {above} of {len(x)} datasets",
-            transform=ax.transAxes,
-            ha="right",
-            va="bottom",
-            fontsize=7,
-            color=style.MEDIAN_COLOR,
-        )
-        ax.set_xlim(lims)
-        ax.set_ylim(lims)
-        ax.set_aspect("equal", adjustable="box")
-        ax.set_xlabel(xlabel, fontsize=7.5)
-        ax.set_ylabel(ylabel, fontsize=7.5)
-        ax.tick_params(labelsize=7)
-    fig.legend(
-        handles=layout.task_handles(marker=True),
-        loc="outside lower center",
-        ncol=3,
-        frameon=False,
-        fontsize=7,
-    )
-    caption = (
-        "One point per dataset (colour = task type). Axes are differences of headroom shares in percentage "
-        "points (pp) of the no-text headroom between two Strands arms on the joint question, each the "
-        "per-dataset mean over the seven predictors of the five-fold mean: (a) the label-free <answer> "
-        "layer-24 hidden vector (experiment1, PCA64) minus zero-shot probabilities (x) against the head-only experiment2 cell "
-        "minus zero-shot (y); (b) head only minus zero-shot (x) against LoRA + head minus zero-shot (y). "
-        f"{SHARE_TEXT}. Dashed line: identity (shaded: above it); the two datasets furthest from it are named."
-    )
-    yield fig, name, caption
-
-
-# ----------------------------------------------------------------------------- qualification pilots
-
-
-def c0_pilot_evidence(receipts, histories, hidden=None, *, name, names=None):
-    """qualification: training pilots (validation loss per epoch and part, throughput, peak GPU memory against
-    the longest training prompt) and the hidden-state pilots' engine difference."""
-    if receipts is None or receipts.empty:
-        return
-    tasks = layout.TASK_ORDER
-    cells = TRAINED
-    fig = plt.figure(figsize=(style.WIDTH_FULL, 4.7), layout="constrained")
-    grid = fig.add_gridspec(2, 3, height_ratios=(1, 1.05))
-    top = [fig.add_subplot(grid[0, i]) for i in range(3)]
-    bottom = [fig.add_subplot(grid[1, i]) for i in range(3)]
-    for letter, ax, task in zip("abc", top, tasks):
-        rows = receipts[receipts.task_type.eq(task)]
-        dataset = rows.dataset_id.iloc[0] if not rows.empty else None
-        title = layout.TASK_LABELS[task] + (f"\n{dataset_label(dataset, names)}" if dataset else "")
-        ax.set_title(f"{letter}  {title}", fontsize=8, linespacing=1.1)
-        data = (
-            histories[histories.task_type.eq(task)]
-            if histories is not None and not histories.empty
-            else None
-        )
-        if data is None or data.empty:
-            _no_data(ax, "no pilot bundle on this machine")
-            continue
-        for (cell, part), frame in data.groupby(["cell", "part"]):
-            frame = frame.sort_values("epoch")
-            color = CELL_COLORS[cell]
-            ax.plot(
-                frame.epoch
-                + (0.04 if cell == "lora_head" else -0.04 if cell == "head_only" else 0),
-                frame.validation_loss,
-                color=color,
-                lw=1.2,
-                ls=PART_LINES.get(int(part), "-"),
-                zorder=2,
-            )
-            for _, point in frame.iterrows():
-                ax.plot(
-                    point.epoch
-                    + (0.04 if cell == "lora_head" else -0.04 if cell == "head_only" else 0),
-                    point.validation_loss,
-                    ls="none",
-                    marker="o",
-                    ms=4,
-                    mfc=color if point.selected else "white",
-                    mec=STRANDS_COLORS["lora_head"] if cell == "lora_only" else "black",
-                    mew=0.5,
-                    zorder=3,
-                )
-        epochs = sorted(data.epoch.unique())
-        ax.set_xticks(epochs, [f"epoch {e}" for e in epochs], fontsize=7)
-        ax.set_xlim(min(epochs) - 0.35, max(epochs) + 0.35)
-        ax.tick_params(axis="y", labelsize=7)
-        layout.light_grid(ax, "y")
-    top[0].set_ylabel("Validation loss (lower = better)", fontsize=7.5)
-    # d: throughput (horizontal bars, one group per task; '–' = no receipt)
-    ax = bottom[0]
-    height = 0.27
-    for k, cell in enumerate(cells):
-        for t, task in enumerate(tasks):
-            row = receipts[receipts.task_type.eq(task) & receipts.cell.eq(cell)]
-            y = t + (k - 1) * height
-            if row.empty:
-                ax.text(
-                    0.1,
-                    y,
-                    "no receipt",
-                    ha="left",
-                    va="center",
-                    fontsize=7,
-                    color=style.MEDIAN_COLOR,
-                )
-                continue
-            ax.barh(
-                y,
-                row.examples_per_second.iloc[0],
-                height * 0.9,
-                color=CELL_COLORS[cell],
-                ec="black",
-                lw=0.4,
-            )
-    ax.set_yticks(range(len(tasks)), [layout.TASK_LABELS[t] for t in tasks], fontsize=7)
-    for tick, task in zip(ax.get_yticklabels(), tasks):
-        tick.set_color(style.TASK_COLORS[task])
-    ax.set_ylim(len(tasks) - 0.5, -0.5)
-    ax.tick_params(axis="y", length=0)
-    ax.set_xlabel("Training examples per second", fontsize=7.5)
-    ax.set_title("d  Training throughput", fontsize=8)
-    ax.tick_params(axis="x", labelsize=7)
-    layout.light_grid(ax, "x")
-    # e: memory against longest prompt
-    ax = bottom[1]
-    for _, row in receipts.iterrows():
-        if not np.isfinite(row.peak_gpu_gib):
-            continue
-        ax.plot(
-            row.max_train_tokens,
-            row.peak_gpu_gib,
-            ls="none",
-            marker="o",
-            ms=5,
-            color=CELL_COLORS[row.cell],
-            mec="black",
-            mew=0.5,
-            zorder=3,
-        )
-    for task, part in receipts.groupby("task_type"):
-        top_row = part.loc[part.peak_gpu_gib.idxmax()] if part.peak_gpu_gib.notna().any() else None
-        if top_row is not None:
-            ax.annotate(
-                layout.TASK_LABELS[task],
-                (top_row.max_train_tokens, top_row.peak_gpu_gib),
-                xytext=(4, 4),
-                textcoords="offset points",
-                fontsize=7,
-                color=style.TASK_COLORS[task],
-            )
-    ax.set_xlabel("Longest training prompt (tokens)", fontsize=7.5)
-    ax.set_ylabel("Peak GPU memory (GiB)", fontsize=7.5)
-    ax.set_title("e  Memory against prompt length", fontsize=8)
-    ax.set_ylim(0, 1.18 * max(receipts.peak_gpu_gib.max(), 1))
-    ax.set_xlim(0, 1.18 * max(receipts.max_train_tokens.max(), 1))
-    ax.tick_params(labelsize=7)
-    layout.light_grid(ax, "y")
-    # f: hidden-state pilots
-    ax = bottom[2]
-    ax.set_title("f  Hidden-state pilots", fontsize=8)
-    if hidden is None or hidden.empty or hidden.max_engine_difference.isna().all():
-        _no_data(ax, "no hidden-state pilot receipt\non this machine")
-        ax.set_xticks([])
+        ax.axvspan(-smallest, smallest, color="#EEF0F2", lw=0, zorder=0)
+        _zero(ax, "x")
         ax.set_yticks([])
-        ax.spines[:].set_visible(False)
-        ax.add_patch(
-            Rectangle(
-                (0.04, 0.3),
-                0.92,
-                0.4,
-                transform=ax.transAxes,
-                fill=False,
-                lw=0.6,
-                ls="--",
-                ec=style.GRID_COLOR,
-            )
+        ax.spines["left"].set_visible(False)
+        ax.set_xlabel("difference in skill")
+        if not len(values):
+            ax.text(0.5, 0.5, "hand-offs lie within one window:\nnot testable", ha="center",
+                    va="center", transform=ax.transAxes, fontsize=8, color=INK)  # fmt: skip
+            continue
+        ordered = values.sort_values()
+        y = np.arange(len(ordered))
+        for name, mark in marks.items():
+            at = np.array([kind.get(d) == name for d in ordered.index])
+            ax.scatter(ordered[at], y[at], s=18, marker=mark, color=OWN, lw=0, label=name)
+        row = rows.loc[key]
+        ax.plot([row["low"], row["high"]], [-2, -2], color=INK, lw=2, solid_capstyle="round")
+        ax.scatter(row["mean"], -2, s=36, color=INK, zorder=3, label="mean and 95% interval")
+        ax.text(row["high"], -2, f"  p = {row['p']:.2g}", va="center", fontsize=7)
+    _legend(fig, axes, 4)
+    caption = (
+        "One dot per dataset after averaging replicates and models. Grey zone: differences called "
+        "negligible in advance. H2 removes the average effect of each model and of each depth, "
+        "then asks how much more the gain drops at the model's own hand-off. H1: exact sign-flip "
+        "two-sided test over datasets. H2: one-sided, hand-offs exchanged between the five models on the shared backbone, and an interval that "
+        "also measures the hand-offs again."
+    )
+    return fig, "hypotheses", caption
+
+
+def first_by_model(table, smallest):
+    """Is the average of the first contrast shared by all models?"""
+    names = _names(table)
+    fig, ax = plt.subplots(figsize=(style.WIDTH_FULL, 2.7))
+    ax.axvspan(-smallest, smallest, color="#EEF0F2", lw=0, zorder=0)
+    rows = table.set_index("model").loc[names]
+    y = np.arange(len(names))
+    ax.hlines(y, rows["low"], rows["high"], color=OWN, lw=2.2, alpha=0.6)
+    ax.scatter(rows["mean"], y, s=30, color=OWN, edgecolor="white", zorder=3)
+    _zero(ax, "x")
+    ax.set_yticks(y, [analysis.models()[m] for m in names], fontsize=8)
+    ax.invert_yaxis()
+    ax.set_xlabel("adapted network − best frozen readout, in skill")
+    caption = (
+        "The first contrast for each model, mean over 18 datasets with 95% dataset intervals. The "
+        "first five share one backbone and two replicates, the others have one. Grey zone: "
+        "differences called negligible in advance. H1 tests the average of these ten models."
+    )
+    return fig, "first_contrast_by_model", caption
+
+
+def robustness(table):
+    """Does the first contrast depend on one choice?"""
+    fig, ax = plt.subplots(figsize=(style.WIDTH_FULL, 2.9))
+    y = np.arange(len(table))
+    for kind, line, label in (
+        ("95% interval", {"lw": 2.2}, "95% dataset interval"),
+        ("range", {"lw": 1.2, "ls": ":"}, "full range"),
+    ):
+        at = (table["bar"] == kind).to_numpy()
+        ax.hlines(y[at], table["low"][at], table["high"][at], color=OWN, label=label, **line)
+    ax.scatter(table["mean"], y, s=26, color=OWN, edgecolor="white", zorder=3)
+    _zero(ax, "x")
+    labels = [f"{r['view']} ({int(r['datasets'])})" for _, r in table.iterrows()]
+    ax.set_yticks(y, labels)
+    ax.invert_yaxis()
+    ax.set_xlabel("adapted network − best frozen readout")
+    _legend(fig, [ax], 2)
+    caption = (
+        "The first contrast under other choices, with the number of datasets. Dotted bars give the "
+        "range over datasets, or over the means that leave one dataset out. One vote per recipe averages "
+        "models of the same recipe first. The log loss row is in nats per row, all others in skill."
+    )
+    return fig, "first_contrast_robustness", caption
+
+
+def network_or_readout(ladder, arms):
+    """With few and with many labels: change the readout, the network, or both?"""
+    names = _names(arms[~arms["twin"]])
+    fig, axes = _panels(names, height=2.4)
+    budgets = sorted(arms["budget"].unique())
+    methods = {
+        "calibrated": ("calibrated only", GREY, "o"),
+        "frozen": ("best frozen readout", FOUND, "o"),
+        "lora": ("adapted network", OWN, "o"),
+        "lora_readout": ("both, new linear readout", SECOND, "s"),
+    }
+    for ax, model in zip(axes[0], names):
+        for k, (method, (label, colour, mark)) in enumerate(methods.items()):
+            means = []
+            for i, budget in enumerate(budgets):
+                table = analysis.join(ladder, arms, budget)
+                table = table.dropna(subset=["lora", "lora_readout"])
+                values = analysis.by_dataset(table[table["model"] == model], method)
+                row = analysis.summarize(values)
+                x = i + (k - 1.5) * 0.08
+                means.append((x, row["mean"]))
+                ax.plot([x, x], [row["low"], row["high"]], color=colour, lw=1.2, alpha=0.55)
+            ax.plot(*zip(*means), color=colour, marker=mark, ms=4.5, lw=1.2, label=label)
+        ax.set_xticks(range(len(budgets)), budgets)
+        ax.set_xlim(-0.4, len(budgets) - 0.6)
+        ax.set_xlabel("labels")
+        _zero(ax)
+    _left(axes, 0, "skill")
+    _legend(fig, axes, 4)
+    caption = (
+        "Skill on held-out rows with 256 and 2,048 labels, mean over 18 datasets with 95% dataset "
+        "intervals. Every arm uses the same labelled rows and starts at the calibrated model. "
+        "First replicate only, because the combined arm has no second one."
+    )
+    return fig, "network_or_readout", caption
+
+
+def window_profile(gains, summary):
+    """Which four layers repay training, and where is the hand-off?"""
+    names = _names(gains)
+    if not names:
+        fig, ax = plt.subplots(figsize=(style.WIDTH_FULL, 1.0))
+        ax.axis("off")
+        ax.text(0.5, 0.5, "The observed hand-offs did not meet the rule for training windows.",
+                ha="center", va="center", fontsize=9, color=INK)  # fmt: skip
+        caption = (
+            "The rule fixed in advance trains windows only when the hand-offs of the models on the "
+            "shared backbone differ by at least four layers."
         )
-    else:
-        data = hidden.dropna(subset=["max_engine_difference"]).reset_index(drop=True)
-        ax.barh(
-            range(len(data)),
-            data.max_engine_difference,
-            color=STRANDS_COLORS["hidden"],
-            ec="black",
-            lw=0.4,
-        )
-        tolerance = data.probability_tolerance.dropna()
-        right = float(data.max_engine_difference.max())
-        if len(tolerance):
-            ax.axvline(tolerance.iloc[0], color=style.WTL_COLORS["loss"], lw=1.0, ls="--")
-            ax.text(
-                tolerance.iloc[0],
-                0.02,
-                "tolerance ",
-                transform=ax.get_xaxis_transform(),
-                ha="right",
-                va="bottom",
-                fontsize=7,
-                color=style.WTL_COLORS["loss"],
-            )
-            right = max(right, float(tolerance.iloc[0]))
-        ax.set_xlim(0, 1.1 * right)
-        ax.set_yticks(
-            range(len(data)), [dataset_label(d, names) for d in data.dataset_id], fontsize=7
-        )
-        ax.set_ylim(len(data) - 0.5, -0.5)
-        ax.tick_params(axis="y", length=0)
-        ax.set_xlabel("Max |Δ probability| vs engine", fontsize=7.5)
-        ax.tick_params(labelsize=7)
-    handles = [Patch(fc=CELL_COLORS[c], ec="black", lw=0.4, label=CELL_LABELS[c]) for c in cells]
-    handles += [
-        Line2D([], [], color=style.MEDIAN_COLOR, ls=PART_LINES[p], lw=1.2, label=f"part {p + 1}")
-        for p in range(3)
-    ]
-    handles += [
-        Line2D(
-            [],
-            [],
-            ls="none",
-            marker="o",
-            ms=4,
-            mfc=style.MEDIAN_COLOR,
-            mec="black",
-            mew=0.5,
-            label="selected epoch (filled)",
-        )
-    ]
-    fig.legend(
-        handles=handles,
-        loc="outside lower center",
-        ncol=7,
-        frameon=False,
-        fontsize=7,
-        handletextpad=0.4,
-        columnspacing=0.9,
+        return fig, "window_profile", caption
+    fig, axes = _panels(names, height=2.2)
+    count = finetune.windows(cohort.window_layers())
+    for ax, model in zip(axes[0], names):
+        _marker(ax, summary, model)
+        part = gains[gains["model"] == model]
+        for i in range(count):
+            row = analysis.summarize(part.groupby("dataset")[f"window{i}"].mean())
+            left, right = i * finetune.WINDOW, (i + 1) * finetune.WINDOW
+            middle = (left + right) / 2
+            ax.plot([left + 0.3, right - 0.3], [row["mean"]] * 2, color=OWN, lw=3)
+            ax.plot([middle] * 2, [row["low"], row["high"]], color=OWN, lw=1, alpha=0.6)
+        _zero(ax)
+        _depth_axis(ax, model)
+    _left(axes, 0, "skill gained")
+    caption = (
+        "Skill gained over the calibrated model by training an adapter in one window of four "
+        "layers, with 2,048 labels. Horizontal bars span the trained layers, thin lines are 95% "
+        "dataset intervals. Vertical line and band: hand-off depth of the released model. Only the "
+        "five models on the shared backbone have windows."
+    )
+    return fig, "window_profile", caption
+
+
+def accessible_or_expressed(table):
+    """Does training make the truth easier to read, or only make the model say it?"""
+    names = _names(table)
+    fig, axes = _panels(names, height=1.75)
+    limit = 1.08 * np.nanmax(np.abs(table[["accessible", "expressed"]].to_numpy()))
+    for ax, model in zip(axes[0], names):
+        part = table[table["model"] == model]
+        cells = part.groupby("dataset")[["accessible", "expressed"]].mean()
+        ax.plot([-limit, limit], [-limit, limit], color=LIGHT, lw=0.8, zorder=0)
+        _zero(ax)
+        _zero(ax, "x")
+        ax.scatter(cells["accessible"], cells["expressed"], s=13, color=OWN, alpha=0.6, lw=0)
+        ax.scatter(*cells.mean(), s=46, color=FOUND, edgecolor="white", zorder=3)
+        ax.set(xlim=(-limit, limit), ylim=(-limit, limit))
+        ax.set_aspect("equal")
+    axes[0, -1 - (len(names) - 1) % COLUMNS // 2].set_xlabel(
+        "change in skill of a fresh linear readout"
+    )
+    _left(axes, 0, "change in the\nmodel's own skill")
+    caption = (
+        "Effect of adapting the network, one dot per dataset and the mean in orange. Horizontal: a "
+        "fresh linear readout of the final states, where the released and the adapted side have "
+        "used the same labels. Vertical: the model's own calibrated answer. Grey: equality."
+    )
+    return fig, "accessible_or_expressed", caption
+
+
+def before_and_after(curves, adapted, bridge, adapted_bridge):
+    """Does training move the depth at which the answer appears?"""
+    names = _names(adapted)
+    fig, axes = _panels(names, rows=2, height=1.18)
+    one, two = (analysis.bridge_curves(b[~b["twin"]]) for b in (bridge, adapted_bridge))
+    for j, model in enumerate(names):
+        for frame, moved, colour, label in (
+            (curves[~curves["twin"]], one, GREY, "released"),
+            (adapted, two, OWN, "after adapting the whole network"),
+        ):
+            table = analysis.curve_summary(frame[frame["model"] == model], "probe_skill")
+            _band(axes[0, j], table, colour, label)
+            part = moved[moved["model"] == model]
+            rows = [analysis.summarize(v["recovery"], depth=d) for d, v in part.groupby("depth")]
+            _band(axes[1, j], pd.DataFrame(rows), colour, label)
+        _zero(axes[0, j])
+        axes[1, j].set_ylim(-0.15, 1.15)
+        _depth_axis(axes[0, j], model, label=False)
+        _depth_axis(axes[1, j], model)
+    _left(axes, 0, "probe skill")
+    _left(axes, 1, "share of the\ndonor's answer")
+    _legend(fig, axes, 2)
+    caption = (
+        "Experiment 1's measurements before and after training on 2,048 labels. Top: skill of "
+        "probes fitted on rows that neither network was trained on. Bottom: share of the answer "
+        "moved by swapping the readout's states between real rows. Bands: 95% dataset intervals."
+    )
+    return fig, "before_and_after", caption
+
+
+def decision_training(table):
+    """Is a released decision model still ahead of its parent once both get labels?"""
+    names = _names(table)
+    fig, ax = plt.subplots(figsize=(style.WIDTH_FULL, 2.4))
+    for i, model in enumerate(names):
+        part = table[table["model"] == model]
+        for shift, column, colour, label in (
+            (-0.2, "calibrated", GREY, "calibrated only"),
+            (0.0, "frozen", FOUND, "best frozen readout"),
+            (0.2, "lora", OWN, "adapted network"),
+        ):
+            row = analysis.summarize(part.groupby("dataset")[column].mean())
+            ax.plot([row["low"], row["high"]], [i + shift] * 2, color=colour, lw=1.6, alpha=0.6)
+            name = label if i == 0 else None
+            ax.scatter(row["mean"], i + shift, s=28, color=colour, edgecolor="white",
+                       zorder=3, label=name)  # fmt: skip
+    _zero(ax, "x")
+    ax.set_yticks(range(len(names)), [analysis.models()[m] for m in names], fontsize=8)
+    ax.invert_yaxis()
+    ax.set_xlabel("released decision model − untuned parent, in skill")
+    _legend(fig, [ax], 3)
+    caption = (
+        "Advantage of a released model over its untuned parent when both read the same prompt and "
+        "use the same 2,048 labels, mean and 95% dataset interval. Pointer and candidate models "
+        "are absent because their parents have no readout for this prompt. H2O and Strands-E4B read in both "
+        "directions and their parents do not, so those two rows mix training with attention."
+    )
+    return fig, "decision_training", caption
+
+
+def elsewhere(table):
+    """What does adapting to one dataset do to answers on others?"""
+    names = _names(table)
+    table = table.assign(change=table["adapted_loss"] - table["released_loss"])
+    fig, ax = plt.subplots(figsize=(style.WIDTH_FULL, 3.0))
+    for i, model in enumerate(names):
+        cells = table[table["model"] == model].groupby("dataset")["change"].mean()
+        ax.scatter(cells, i + _spread(len(cells)), s=12, color=OWN, alpha=0.5, lw=0)
+        row = analysis.summarize(cells)
+        ax.plot([row["low"], row["high"]], [i, i], color=INK, lw=2, solid_capstyle="round")
+        ax.scatter(row["mean"], i, s=30, color=INK, zorder=3)
+    _zero(ax, "x")
+    ax.set_yticks(range(len(names)), [analysis.models()[m] for m in names], fontsize=8)
+    ax.invert_yaxis()
+    ax.set_xlabel("change in log loss on two other datasets (nats)")
+    caption = (
+        "Each dot is a network adapted to one dataset and asked about two others in the published "
+        "format, without new labels. Positive values are worse than the released model."
+    )
+    return fig, "other_datasets", caption
+
+
+# --------------------------------------------------------------------------- synthesis
+def depth_story(reach, summary, gains):
+    """One line per model: when is the answer readable, when is it handed over, what repays training?"""
+    names = _names(summary)
+    count = finetune.windows(cohort.window_layers())
+    summary = _shares(summary)
+    reach = reach.assign(reach=analysis.share_of_network(reach, "reach"))
+    width = 1 / count
+    fig, ax = plt.subplots(figsize=(style.WIDTH_FULL, 3.9))
+    columns = [f"window{i}" for i in range(count)]
+    means = gains.reindex(columns=["model", *columns]).groupby("model")[columns].mean()
+    top = max(float(means.to_numpy(float).max(initial=0)), 1e-6)
+    for i, model in enumerate(names):
+        for k in range(count if model in means.index else 0):
+            gain = means.loc[model, f"window{k}"]
+            value = max(0.0, gain) / top
+            ax.add_patch(
+                plt.Rectangle((k * width + 0.003, i - 0.32), width - 0.006, 0.64,
+                              facecolor=EFFORT(value), edgecolor=GREY if gain < 0 else LIGHT,
+                              hatch="////" if gain < 0 else None, lw=0.6)
+            )  # fmt: skip
+        row = summary.set_index("model").loc[model]
+        if pd.notna(row["handoff"]):
+            ax.plot([row["handoff"]] * 2, [i - 0.42, i + 0.42], color=INK, lw=2.2, zorder=4,
+                    label="hand-off" if i == 0 else None)  # fmt: skip
+        for key, colour, label in (
+            ("probe_skill", FOUND, "truth readable"),
+            ("aligned_agreement", OWN, "own answer readable"),
+        ):
+            part = reach[(reach["curve"] == key) & (reach["model"] == model)].dropna()
+            if len(part):
+                x = analysis.by_dataset(part, "reach").median()
+                ax.scatter(x, i, s=36, color=colour, edgecolor="white", zorder=5,
+                           label=label if i == 0 else None)  # fmt: skip
+    ax.set_yticks(range(len(names)), [analysis.models()[m] for m in names], fontsize=8)
+    ax.set_ylim(len(names) - 0.4, -0.6)
+    _share_axis(ax)
+    bar = plt.cm.ScalarMappable(cmap=EFFORT)
+    bar.set_clim(0, top)
+    fig.colorbar(
+        bar, ax=ax, shrink=0.8, pad=0.01, label="skill gained by training\nthese four layers"
+    )
+    _legend(fig, [ax], 3)
+    caption = (
+        "All depth measurements on one axis. Cells: mean skill gained by adapting only these four "
+        "layers, hatched where training lost skill, for the five models on the shared backbone. Dots: median depth at which a curve reaches 90% of its highest value. Line: median "
+        "hand-off depth on real rows."
+    )
+    return fig, "depth_story", caption
+
+
+def accounts(ladder, arms, budget):
+    """From label frequencies to the adapted network: which step adds what, per question type?"""
+    table = analysis.join(ladder, arms, budget)
+    kind = analysis.kinds()
+    table["kind"] = table["dataset"].map(kind).fillna("other")
+    names = list(dict.fromkeys(kind[d] for d in kind if d in set(table["dataset"]))) or ["other"]
+    steps = {
+        "native": ("published answer", GREY),
+        "calibrated": ("+ calibration", GREY),
+        "frozen": ("+ best frozen readout", FOUND),
+        "lora": ("adapted network", OWN),
+    }
+    fig, axes = plt.subplots(
+        1, len(names), figsize=(style.WIDTH_FULL, 2.4), sharey=True, sharex=True, squeeze=False
+    )
+    for ax, name in zip(axes[0], names):
+        part = table[table["kind"] == name]
+        for i, (column, (_, colour)) in enumerate(steps.items()):
+            values = analysis.by_dataset(part, column)
+            ax.scatter(values, i + _spread(len(values)), s=10, color=colour, alpha=0.45, lw=0)
+            row = analysis.summarize(values)
+            ax.plot([row["low"], row["high"]], [i, i], color=colour, lw=2.2)
+            ax.scatter(row["mean"], i, s=34, color=colour, edgecolor="white", zorder=3)
+        ax.set_title(f"{name} ({part['dataset'].nunique()})", fontsize=8)
+        ax.set_xlabel("skill")
+        _zero(ax, "x")
+    axes[0, 0].set_yticks(range(len(steps)), [v[0] for v in steps.values()])
+    axes[0, 0].invert_yaxis()
+    caption = (
+        f"Skill with {budget:,} labels by question type, averaged over the ten models. Small dots "
+        "are datasets, large dots means with 95% dataset intervals. For score questions the "
+        "published options describe strength of evidence while labels are training quantiles, so "
+        "the published answer is scored on a scale it was never told. For H2O the published answer "
+        "is the network's own letter probabilities, before the product's calibration."
+    )
+    return fig, "accounts_by_question_type", caption
+
+
+def beside_decisionlift(table, tests):
+    """Do models help a tabular predictor less where they hold more than they say?"""
+    columns = {
+        "said": "skill of the calibrated answer",
+        "held": "held beyond the answer",
+        "learnable": "learnable beyond that",
+    }
+    marks = dict(zip(_names(table), "os^D"))
+    fig, axes = plt.subplots(1, 3, figsize=(style.WIDTH_FULL, 2.7), sharey=True, squeeze=False)
+    found = tests.set_index("quantity")
+    tested = found.loc["held, given said"]
+    for ax, (column, label) in zip(axes[0], columns.items()):
+        for model, mark in marks.items():
+            part = table[table["model"] == model]
+            ax.scatter(part[column], part["lift"], s=16, marker=mark, color=OWN, alpha=0.55, lw=0,
+                       label=analysis.models()[model])  # fmt: skip
+        row = found.loc[column]
+        ax.set_title(f"rank correlation {row['correlation']:.2f}", fontsize=8)
+        ax.set_xlabel(label)
+        _zero(ax)
+        _zero(ax, "x")
+    axes[0, 0].set_ylabel("DecisionLift: gain for\na tabular predictor")
+    _legend(fig, axes, 4)
+    result = (
+        f"{tested['correlation']:.2f}, p = {tested['p']:.2g}"
+        if pd.notna(tested["p"])
+        else "not testable with incomplete or constant ranks"
     )
     caption = (
-        "Qualification pilots as recorded by the receipts on this machine (not a signed review). "
-        "a–c: validation loss after each training epoch for every cross-fit part (line style) of each trained "
-        "experiment2 configuration (colour) on the smallest selected dataset of each task, outer fold 0, at most 256 "
-        "training and 64 test rows; the filled marker is the epoch the fit keeps (lowest validation loss); "
-        "loss scales differ by task (binary, multiclass and nine-level ordinal targets). d: training "
-        "examples per second over all epochs and parts. e: peak allocated GPU memory of the pilot against the "
-        "longest joint training prompt in its sample (coinciding configurations overlap). f: largest absolute "
-        "difference between the saved-vector head and the publisher's engine on the hidden-state pilots (Fake Job "
-        "Posting, Wine Review, Book Readability), with the 0.005 tolerance. 'No receipt' marks a pilot without a "
-        "receipt here."
+        "The four models with the same released weights in both studies, one mark per dataset. "
+        "Vertical: DecisionLift's published gain, averaged over its four predictors. Horizontal: "
+        "this study's skill of the answer, what a better frozen readout adds, and what adapting the "
+        "network adds. Correlations are taken within a model and averaged. The middle quantity "
+        "contains the left one with a minus sign, so only its correlation given the left one is "
+        f"tested: {result}, datasets exchanged within a "
+        "question type. Both studies share rows and labels. Exploratory."
     )
-    yield fig, name, caption
+    return fig, "beside_decisionlift", caption

@@ -530,7 +530,7 @@ provides-extras = ["dev", "notebooks", "jev", "models", "evaluation", "control",
 
 [[package]]
 name = "decisionsubtext"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "decisionlift", extra = ["evaluation"] },
@@ -571,15 +571,18 @@ strands = [
     { name = "strands-decider", extra = ["cuda"], marker = "sys_platform == 'linux'" },
 ]
 training = [
+    { name = "flash-linear-attention", marker = "sys_platform == 'linux'" },
     { name = "peft" },
     { name = "safetensors" },
     { name = "torch" },
+    { name = "transformers" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "accelerate", marker = "extra == 'dev'", specifier = "==1.15.0" },
     { name = "decisionlift", extras = ["evaluation"], url = "https://github.com/andreasgoethals/DecisionLift/archive/bab467ae84fbc51033425ca00b367aea6c50b3b4.zip" },
+    { name = "flash-linear-attention", marker = "sys_platform == 'linux' and extra == 'training'", specifier = "==0.6.2" },
     { name = "ipykernel", marker = "extra == 'dev'", specifier = ">=6.29,<8" },
     { name = "ipykernel", marker = "extra == 'notebooks'", specifier = ">=6.29,<8" },
     { name = "ipython", marker = "extra == 'dev'", specifier = ">=8,<10" },
@@ -609,6 +612,7 @@ requires-dist = [
     { name = "torch", marker = "extra == 'training'", specifier = "==2.12.1" },
     { name = "tqdm", specifier = "==4.70.1" },
     { name = "transformers", marker = "extra == 'dev'", specifier = "==5.17.0" },
+    { name = "transformers", marker = "extra == 'training'", specifier = "==5.17.0" },
 ]
 provides-extras = ["dev", "notebooks", "strands", "training"]
 

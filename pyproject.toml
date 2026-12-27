@@ -4,10 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "decisionsubtext"
-version = "0.1.0"
-description = "Whether a typed decision model's hidden states and label-trained adaptations carry tabular-prediction signal beyond its answer probabilities"
+version = "0.2.0"
+description = "Probing where decisions become readable in ten decision models and testing whether fine-tuning improves on frozen readouts using DecisionLift."
 readme = "README.md"
 license = "MIT"
+keywords = ["decision models", "DecisionLift", "mechanistic interpretability", "activation patching", "linear probing", "fine-tuning", "LoRA", "tabular data"]
 license-files = ["LICENSE"]
 authors = [{ name = "Andreas Goethals" }]
 
@@ -30,8 +31,10 @@ dev = [
 ]
 notebooks = ["ipython>=8,<10", "ipykernel>=6.29,<8", "jupyterlab>=4,<5", "nbclient>=0.10,<1", "nbformat>=5.10,<6"]
 strands = ["strands-decider[cuda] @ https://github.com/strands-labs/strands-decider/archive/b9fc83626bcca822d00f822d6c2e151b8d244ee9.zip ; sys_platform == 'linux'"]
-# Training dependencies alone do not qualify a site runtime.
-training = ["torch==2.12.1", "safetensors>=0.6", "peft==0.21.0"]
+# What the Sofia tasks import, with the Gated DeltaNet kernels. Installing them does not qualify
+# a runtime: experiment0 does. See documentation/SOFIA.md.
+training = ["torch==2.12.1", "safetensors>=0.6", "peft==0.21.0", "transformers==5.17.0",
+    "flash-linear-attention==0.6.2 ; sys_platform == 'linux'"]
 
 [project.urls]
 Repository = "https://github.com/andreasgoethals/DecisionSubtext"

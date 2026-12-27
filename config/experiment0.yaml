@@ -1,0 +1,26 @@
+# experiment0: is every measurement trustworthy? Local tests first, then gates on a Sofia H200.
+# Later experiments run only after every model passes its gates in the same run.
+phase: experiment0
+version: 7
+# The owner turns this on in a reviewed commit, after the gate receipts are accepted.
+scientific_execution_enabled: false
+gates:
+  requests: 48              # real requests per model, spread over the three question types
+  pairs: 32                 # controlled pairs per task
+  typed: 64                 # controlled yes/no and counting questions
+  limits:                   # `gap` = largest difference in one option's probability
+    publisher_gap: 0.05     # against the publisher's own code, in BF16
+    publisher_mean_gap: 0.01
+    parent_state_gap: 0.02  # the untuned parent against stock Transformers, relative
+    repeat_gap: 0.005       # the same batch twice: the noise floor
+    precision_gap: 0.05     # BF16 against FP32
+    batch_gap: 0.03         # alone against padded beside a request at the token limit
+    lens_gap: 0.01          # the lens at the last depth against the model
+    patch_gap: 0.03         # after copying every position, against the donor run
+    stored_gap: 0.03        # starting a window from stored states, against the whole network
+    aligned_share: 0.80     # controlled pairs whose prompts align token by token
+    usable_tasks: 2         # controlled tasks with enough solved pairs
+    frozen_start_gap: 0.01  # an untrained adapter against the calibrated model, select loss
+    layers_with_gradient: 1.0
+    overfit_loss_share: 0.7 # loss on 32 controlled rows after a short training, relative to the start
+    peak_memory_gib: 120    # training and reading at the token limit must fit an H200

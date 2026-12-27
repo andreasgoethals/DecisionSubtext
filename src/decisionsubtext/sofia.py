@@ -1,4 +1,18 @@
-"""Plan Sofia arrays offline. Research execution stays disabled."""
+"""Plan, render and run the study's Sofia jobs. Nothing here submits a job.
+
+    cpu-check, h200-check                       synthetic site checks
+    prepare-inputs -> input-check               the 18 databases, built from original sources
+    prepare-models                              17 pinned snapshots
+    plan-rows                                   sampled rows, tokenized under every layout
+    gate                                        experiment 0 on real weights, one H200 per model
+    controlled, trace                           experiment 1
+    adapt, windows                              experiment 2
+    export                                      one verified ZIP of tables per experiment
+
+`controlled`, `trace`, `adapt` and `windows` stay blocked until `config/experiment0.yaml` enables them
+in a committed revision, and even then refuse to start before every gate has passed in the same run.
+`windows` also waits for every trace of the shared backbone and for `study.window_rule`.
+"""
 
 import argparse
 import json
@@ -10,84 +24,77 @@ import sys
 import time
 from pathlib import Path, PurePosixPath
 
+from decisionlift.core.utils.files import atomic_output
 from decisionlift.core.utils.serialization import digest, file_sha256
 from decisionlift.platform.slurm import SlurmExecutor
 
-from decisionsubtext import adaptation, benchmark, paths, sofia_inputs, sofia_model
+from decisionsubtext import benchmark, paths, sofia_inputs, study
 from decisionsubtext import sofia_site as site
 from decisionsubtext.config import load_config, run_identity
 
-PROBES = ("cpu-check", "h200-check", "input-check")
-PREPARE = "prepare-inputs"
-MODEL = "prepare-strands"
-OPERATIONS = (*PROBES, PREPARE, MODEL)
-INPUT_ACTIONS = (PREPARE, "input-check", MODEL)
-PARTS = ("part0", "part1", "part2")
+PREPARE, MODELS, ROWS = "prepare-inputs", "prepare-models", "plan-rows"
+SYNTHETIC = ("cpu-check", "h200-check")
+#: Steps bound to an approved plan or to an earlier receipt by its SHA-256.
+APPROVED = (PREPARE, "input-check", MODELS, ROWS)
+RESEARCH = ("controlled", "trace", "adapt", "windows")
+EXPORTS = ("experiment0", "experiment1", "experiment2")
+#: Everything experiment 0 owns.
+TEST_STAGES = (*SYNTHETIC, *APPROVED, "gate")
 
 
-def tasks():
-    """Equal array indices identify the same bundle across the three fits and CPU merge."""
-    from decisionsubtext.export import STUDIES
+def tasks() -> dict[str, list[dict]]:
+    """Every stage with its tasks. An array index always means the same task."""
+    single = {s: [{}] for s in (*SYNTHETIC, *APPROVED)}
+    return {**single, **study.tasks(), "export": [{"experiment": e} for e in EXPORTS]}
 
-    hidden = load_config("qualification")["hidden_pilots"]["datasets"]
-    datasets = sorted(e["id"] for e in benchmark.selected_datasets())
-    if not set(hidden) <= set(datasets) or adaptation.config()["crossfit"]["parts"] != len(PARTS):
-        raise ValueError("Sofia plan differs from the study configuration")
-    stages = {
-        "cpu-check": [{}],
-        PREPARE: [{}],
-        "input-check": [{}],
-        MODEL: [{}],
-        "h200-check": [{}],
-        "hidden-pilot": [{"dataset": d} for d in hidden],
-        "training-pilot": [
-            {"task_type": t, "cell": c} for t in adaptation.TASK_TYPES for c in adaptation.CELLS
-        ],
-        "wine-stress": [{}],
-        "extract": [{"dataset": d} for d in datasets],
-    }
-    # Canonical ordering makes indices independent of catalog traversal and predictor count.
-    bundles = sorted({(r["dataset_id"], r["fold"], r["cell"]) for r in adaptation.training_plan()})
-    for i, stage in enumerate(PARTS):
-        stages[stage] = [dict(dataset=d, fold=f, cell=c, part=i) for d, f, c in bundles]
-    stages["finalize"] = [dict(dataset=d, fold=f, cell=c) for d, f, c in bundles]
-    stages["export"] = [{"study": s} for s in STUDIES]
-    return stages
+
+def enabled(stage) -> bool:
+    return (
+        stage not in RESEARCH
+        or load_config("experiment0").get("scientific_execution_enabled") is True
+    )
+
+
+def experiment(stage, row) -> str:
+    if stage == "export":
+        return row["experiment"]
+    if stage in TEST_STAGES:
+        return "experiment0"
+    return study.OWNER[stage]
 
 
 def partition(stage):
-    return site.CPU if stage in ("cpu-check", *INPUT_ACTIONS, "finalize", "export") else site.GPU
+    if stage not in tasks():
+        raise ValueError("Unknown Sofia stage")
+    return site.GPU if stage in ("h200-check", *study.STAGES) else site.CPU
 
 
-def describe(stage, index, stages):
-    """Return one deterministic task description. Never execute a research command."""
+def _known(stage, index):
+    stages = tasks()
     if stage not in stages or type(index) is not int or index not in range(len(stages[stage])):
         raise ValueError("Unknown Sofia stage or array index")
-    row = stages[stage][index]
-    data = {
+    return stages[stage][index]
+
+
+def describe(stage, index):
+    """One task in words: what array index `index` of `stage` computes and where."""
+    row = _known(stage, index)
+    return {
         "stage": stage,
+        "experiment": experiment(stage, row),
         "index": index,
         "partition": partition(stage),
         "task": row,
-        "plan_sha256": digest(stages),
-        "research_execution": False,
+        "plan_sha256": digest(tasks()),
+        "enabled": enabled(stage),
     }
-    if stage in OPERATIONS:
-        return data
-    module = {"hidden-pilot": "hidden_states", "extract": "hidden_states", "export": "export"}.get(
-        stage, "adaptation"
-    )
-    args = [arg for key, value in row.items() for arg in ("--" + key.replace("_", "-"), str(value))]
-    if stage in ("hidden-pilot", "training-pilot"):
-        args.append("--pilot")
-    if stage == "wine-stress":
-        args.append("--wine-stress")
-    if stage == "finalize":
-        args.append("--finalize-only")
-    if stage != "export":
-        args.append("--execute")
-    data["planned_argv"] = ["-m", f"decisionsubtext.{module}", *args]
-    return data
+
+
+def approval(stage):
+    """The digest an operator approves before the step that uses the network."""
+    from decisionsubtext import prepared
+
+    return digest(sofia_inputs.source_plan() if stage == PREPARE else prepared.model_plan())
 
 
 def command(
@@ -98,23 +105,24 @@ def command(
     account,
     python,
     minutes,
-    concurrency,
+    concurrency=1,
     dependencies=(),
     sha256=None,
+    only=None,
 ):
-    """Render a preparation job, preflight or a non-submittable research resource plan via DecisionLift."""
+    """Render one sbatch line through DecisionLift. Blocked research renders no command."""
     stages = tasks()
     if stage not in stages or min(minutes, concurrency) < 1:
         raise ValueError("Choose a known stage, positive walltime and array limit")
-    if stage in INPUT_ACTIONS:
+    if stage in APPROVED:
         if not re.fullmatch("[a-f0-9]{64}", sha256 or ""):
-            raise ValueError("Supply the approved source plan or local preparation SHA-256")
-        if stage == PREPARE and sha256 != digest(sofia_inputs.source_plan()):
-            raise ValueError("Source plan digest mismatch")
+            raise ValueError("Supply the approved plan or preparation SHA-256")
+        if stage in (PREPARE, MODELS) and sha256 != approval(stage):
+            raise ValueError("Plan digest mismatch")
     elif sha256:
         raise ValueError("Unexpected input digest")
     root = site.project_path(project)
-    folder = root / "runs" / site.component(run)
+    folder = root / "scheduler" / site.component(run)
     interpreter = PurePosixPath(python)
     if (
         not interpreter.is_absolute()
@@ -125,8 +133,7 @@ def command(
         or interpreter.parent.parent == root / "envs"
     ):
         raise ValueError("Use the explicit site interpreter below the project envs directory")
-    size = len(stages[stage])
-    queue = partition(stage)
+    size, queue = len(stages[stage]), partition(stage)
     resources = dict(
         account=site.component(account),
         partition=queue,
@@ -134,7 +141,7 @@ def command(
         time=str(minutes),
         cpus_per_task=site.CPUS[queue],
         job_name=f"dst-{stage}",
-        output=str(folder / "logs" / "%x-%A_%a-%j.log"),
+        output=str(folder / "%x-%A_%a-%j.log"),
         open_mode="append",
         export="NONE",
     )
@@ -143,104 +150,38 @@ def command(
     else:
         resources["ntasks"] = 1
     if size > 1:
-        resources["array"] = f"0-{size - 1}%{min(size, concurrency)}"
+        # `only` reruns chosen indices. Finished bundles are verified and reused either way.
+        chosen = range(size) if only is None else sorted(set(only))
+        if not chosen or not set(chosen) <= set(range(size)):
+            raise ValueError("Unknown array index")
+        listed = f"0-{size - 1}" if only is None else ",".join(map(str, chosen))
+        resources["array"] = f"{listed}%{min(len(chosen), concurrency)}"
+    elif only is not None:
+        raise ValueError("This stage has a single task")
     if any(not re.fullmatch("[1-9][0-9]*", job) for job in dependencies) or len(
         set(dependencies)
     ) != len(dependencies):
         raise ValueError("Use distinct numeric Sofia job IDs")
-    if stage == "finalize":
-        if len(dependencies) != 3:
-            raise ValueError("Finalization needs the three matching part array IDs")
-        resources["dependency"] = "aftercorr:" + ":".join(dependencies)
-    elif dependencies:
+    if dependencies:
         resources["dependency"] = "afterok:" + ":".join(dependencies)
-    script = "h200.slurm" if queue == site.GPU else "cpu.slurm"
-    result = {"stage": stage, "tasks": size, "resources": resources, "plan_sha256": digest(stages)}
-    if stage in OPERATIONS:
-        args = [f"scripts/slurm/sofia/{script}", project, run, python, account]
-        if stage in INPUT_ACTIONS:
-            args.extend([stage, sha256])
-        result["command"] = shlex.join(SlurmExecutor().command(args, resources=resources))
-    else:
+    result = {
+        "stage": stage,
+        "experiments": sorted({experiment(stage, row) for row in stages[stage]}),
+        "tasks": size,
+        "resources": resources,
+        "plan_sha256": digest(stages),
+    }
+    if not enabled(stage):
         result["blocked"] = (
-            "Research requires approved H200 runtime, independently verified Sofia inputs and study gates"
+            "Accept the experiment0 gate receipts, then set scientific_execution_enabled in a "
+            "committed revision of config/experiment0.yaml"
         )
+        return result
+    script = "h200.slurm" if queue == site.GPU else "cpu.slurm"
+    args = [f"scripts/slurm/sofia/{script}", stage, project, run, python, account]
+    args += [sha256] if stage in APPROVED else []
+    result["command"] = shlex.join(SlurmExecutor().command(args, resources=resources))
     return result
-
-
-def cpu_probe():
-    """Exercise all three held-out parts and the ensemble using known probabilities."""
-    import numpy as np
-
-    train, test = np.arange(12), np.arange(12, 15)
-    assignment = adaptation.crossfit_parts(
-        train, dataset_id="probe", split_id="synthetic", fold=0, seed=benchmark.SEED
-    )
-    fits, seen = [], []
-    for k in range(3):
-        fit, hold = adaptation.fit_partition(train, assignment, k)
-        scores = np.full((15, 2), np.nan)
-        p = (k + 1) / 4
-        scores[np.r_[hold, test]] = [p, 1 - p]
-        fits.append(scores)
-        seen.append(fit)
-    merged = adaptation.assemble_fold(
-        15, train, test, assignment, fits, seen, nonempty=np.ones(15, dtype=bool)
-    )
-    np.testing.assert_array_equal(merged[train, 0], (assignment + 1) / 4)
-    np.testing.assert_allclose(merged[test], 0.5)
-    return {"synthetic_rows": len(merged), "crossfit_parts": len(fits)}
-
-
-def pointer_step(device):
-    """Exercise the publisher's readout, gradients and optimizer using synthetic vectors."""
-    import torch
-    from strands_decider.modeling import PointerHead
-
-    torch.manual_seed(benchmark.SEED)
-    head = PointerHead(2048, 256).to(device)
-    optimizer = torch.optim.AdamW(head.parameters(), lr=1e-4)
-    before = head.q.weight.detach().clone()
-    x = torch.randn(8, 2048, device=device)
-    keys = torch.randn(8, 30, 2048, device=device)
-    logits = head(x, keys)
-    loss = torch.nn.functional.cross_entropy(logits, torch.arange(8, device=device))
-    loss.backward()
-    norm = torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0, error_if_nonfinite=True)
-    optimizer.step()
-    if (
-        not torch.isfinite(loss)
-        or not torch.isfinite(head.q.weight).all()
-        or torch.equal(before, head.q.weight)
-        or norm <= 0
-    ):
-        raise RuntimeError("Synthetic pointer-head update failed")
-    return {
-        "examples": len(x),
-        "options": keys.shape[1],
-        "loss": float(loss.detach()),
-        "gradient_norm": float(norm),
-    }
-
-
-def gpu_probe():
-    import torch
-
-    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
-        raise RuntimeError("Expected one visible H200")
-    name = torch.cuda.get_device_name(0)
-    if "H200" not in name or torch.cuda.get_device_capability(0) != (9, 0):
-        raise RuntimeError("Wrong accelerator for the Sofia worker")
-    torch.cuda.reset_peak_memory_stats()
-    measured = pointer_step("cuda")
-    torch.cuda.synchronize()
-    return {
-        **measured,
-        "gpu": name,
-        "torch": str(torch.__version__),
-        "cuda": torch.version.cuda,
-        "peak_gpu_bytes": torch.cuda.max_memory_allocated(),
-    }
 
 
 def _checkout():
@@ -255,16 +196,44 @@ def _checkout():
     pins = {line.split()[1]: line.split()[0] for line in lines}
     if not {"vsc-library", "dm-library"} <= pins.keys():
         raise RuntimeError("Missing pinned submodules")
-    return pins
+    committed = subprocess.check_output(
+        ["git", "ls-tree", "HEAD", "--", "dm-library", "vsc-library"], text=True
+    ).splitlines()
+    declared = {
+        parts[3]: parts[2]
+        for line in committed
+        if (parts := line.split())[:2] == ["160000", "commit"]
+    }
+    if declared != {name: pins[name] for name in ("dm-library", "vsc-library")}:
+        raise RuntimeError("Submodule checkout differs from the committed pins")
+    return declared, pins
 
 
-def preflight(stage):
-    """Keep each attempt's receipt in the run, including failed source checks."""
-    if stage not in OPERATIONS:
-        raise ValueError("Only preflight checks and independent preparation are enabled")
+def _index(stage):
+    """The array index of this job, or None for a single task."""
+    value = os.getenv("SLURM_ARRAY_TASK_ID")
+    if (len(tasks()[stage]) > 1) != (value is not None):
+        raise ValueError("Array stages need an index and single stages refuse one")
+    if value is None:
+        return None
+    if not re.fullmatch("0|[1-9][0-9]*", value):
+        raise ValueError("Invalid array index")
+    _known(stage, int(value))
+    return int(value)
+
+
+def execute(stage):
+    """Run this job's task and keep a receipt of every attempt, failed ones included."""
+    if stage not in tasks():
+        raise ValueError("Unknown Sofia stage")
+    if not enabled(stage):
+        raise RuntimeError("Research stages are disabled in config/experiment0.yaml")
+    index = _index(stage)
     context = site.require_worker(partition(stage))
     folder = site.output_root().parent
-    with site.writer_lock(folder):
+    label = stage if index is None else f"{stage}-{index}"
+    wait = 0 if index is None else 300
+    with site.task_lock(folder, label, wait=wait):
         # A seal might have completed after the first check.
         site.require_worker(partition(stage))
         receipts = folder / "execution"
@@ -272,29 +241,42 @@ def preflight(stage):
             raise ValueError("Linked execution receipt directory")
         receipts.mkdir(exist_ok=True)
         attempt = site.component(os.getenv("SLURM_RESTART_COUNT") or "0")
-        target = receipts / f"{stage}-{context['job_id']}-{attempt}.json"
         info = {
-            "schema": "decisionsubtext.sofia.probe.v2",
+            "schema": "decisionsubtext.sofia.execution.v3",
             "stage": stage,
+            "index": index,
+            "experiment": experiment(stage, tasks()[stage][index or 0]),
+            "task": tasks()[stage][index or 0],
+            "plan_sha256": digest(tasks()),
             **context,
             "run_id": os.environ[site.RUN_ENV],
             "attempt": attempt,
+            "status": "running",
         }
         started = time.perf_counter()
-        with target.open("x", encoding="utf-8") as stream:
-            try:
-                _run(stage, info)
-                info["status"] = "passed"
-            except BaseException as error:
-                info.update(status="failed", error_type=type(error).__name__)
-                raise
-            finally:
-                info["elapsed_seconds"] = time.perf_counter() - started
-                json.dump(info, stream, indent=2, allow_nan=False)
+        receipt = receipts / f"{label}-{context['job_id']}-{attempt}.json"
+        if receipt.exists() or receipt.is_symlink():
+            raise FileExistsError(receipt)
+
+        def save():
+            # The task lock excludes another writer. Never truncate a readable receipt.
+            with atomic_output(receipt) as stage_file:
+                stage_file.write_text(json.dumps(info, indent=2, allow_nan=False), encoding="utf-8")
+
+        save()
+        try:
+            _run(stage, index, info)
+            info["status"] = "passed"
+        except BaseException as error:
+            info.update(status="failed", error_type=type(error).__name__)
+            raise
+        finally:
+            info["elapsed_seconds"] = time.perf_counter() - started
+            save()
         return info
 
 
-def _run(stage, info):
+def _run(stage, index, info):
     if os.getenv("DECISIONLIFT_PLATFORM") != "slurm" or sys.version_info[:2] != (3, 12):
         raise RuntimeError("Expected the locked Python 3.12 Sofia environment")
     root = paths.REPO_ROOT
@@ -311,46 +293,138 @@ def _run(stage, info):
         raise RuntimeError("Use a clean frozen checkout")
     if root != Path(os.environ[site.PROJECT_ENV]) / "code" / run["commit"]:
         raise RuntimeError("Sofia checkout must match the selected study commit")
-    pins = _checkout()
+    declared, pins = _checkout()
     info.update(
         {
             "run": run,
             "lock_sha256": file_sha256(root / "uv.lock"),
-            "library": pins["vsc-library"],
+            "library": declared["vsc-library"],
+            "committed_submodules": declared,
             "submodules": pins,
             **benchmark.sofia_dependencies(),
             "python": sys.version.split()[0],
             "interpreter": sys.executable,
-            "modules": os.getenv("LOADEDMODULES", "").split(":")
-            if os.getenv("LOADEDMODULES")
-            else [],
-            "plan_sha256": digest(tasks()),
-            "synthetic": stage in ("cpu-check", "h200-check"),
+            "modules": [m for m in os.getenv("LOADEDMODULES", "").split(":") if m],
+            "synthetic": stage in SYNTHETIC,
         }
     )
-    if stage in INPUT_ACTIONS:
-        operation = {
+    info.update(_operation(stage, index, info))
+
+
+def _operation(stage, index, info) -> dict:
+    from decisionsubtext import evidence, gates, prepared
+
+    if stage == "cpu-check":
+        name = f"storage-{info['job_id']}-{info['attempt']}"
+        return gates.site_storage(site.output_root() / "experiment0/results/storage" / name)
+    if stage == "h200-check":
+        return gpu_probe()
+    if stage in APPROVED:
+        step = {
             PREPARE: sofia_inputs.prepare,
-            MODEL: sofia_model.prepare,
             "input-check": sofia_inputs.check_inputs,
+            MODELS: prepared.prepare_models,
+            ROWS: prepared.plan_rows,
         }[stage]
-        result = operation(info, os.environ["DECISIONSUBTEXT_INPUT_SHA256"])
-    else:
-        result = cpu_probe() if stage == "cpu-check" else gpu_probe()
-    info.update(result)
+        return step(info, os.environ["DECISIONSUBTEXT_INPUT_SHA256"])
+    if stage == "export":
+        name = EXPORTS[index]
+        extra = {"coverage": prepared.coverage(site.run_root())} if index == 0 else None
+        where = prepared.open_site()
+        prepared.check_qualification(where)
+        target = evidence.export(where, name, extra, reuse=True)
+        return {"export": target.name, "export_sha256": file_sha256(target)}
+    info["gpu"] = require_h200()
+    return prepared.run(stage, index)
 
 
-def main():
+def require_h200():
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+        raise RuntimeError("Expected one visible H200")
+    name = torch.cuda.get_device_name(0)
+    if "H200" not in name or torch.cuda.get_device_capability(0) != (9, 0):
+        raise RuntimeError("Wrong accelerator for the Sofia worker")
+    return name
+
+
+def gpu_probe():
+    """The accelerator, the installed kernels and one training step of a random network."""
+    import torch
+
+    from decisionsubtext import gates
+
+    name = require_h200()
+    torch.cuda.reset_peak_memory_stats()
+    measured = gates.synthetic_gpu("cuda")
+    torch.cuda.synchronize()
+    return {
+        **measured,
+        "gpu": name,
+        "torch": str(torch.__version__),
+        "cuda": torch.version.cuda,
+        "peak_gpu_bytes": torch.cuda.max_memory_allocated(),
+    }
+
+
+def matches_plan(body, run, plan, expected):
+    """Match the exact work assigned to the index, including single-job stages."""
+    if not isinstance(body, dict) or not isinstance(body.get("stage"), str):
+        return False
+    rows = plan.get(body["stage"], [])
+    index = body.get("index")
+    return bool(rows) and (
+        body.get("schema") == "decisionsubtext.sofia.execution.v3"
+        and body.get("cluster") == "sofia"
+        and body.get("run_id") == run
+        and body.get("plan_sha256") == expected
+        and body.get("status") in ("running", "failed", "passed")
+        and "index" in body
+        and (index is None if len(rows) == 1 else type(index) is int and 0 <= index < len(rows))
+        and body.get("task") == rows[index or 0]
+    )
+
+
+def progress():
+    """Which planned tasks have a passed attempt in this run. Reads receipts only."""
+    folder = site.run_root() / "execution"
+    done = {}
+    plan = tasks()
+    expected = digest(plan)
+    for path in folder.glob("*.json") if folder.is_dir() else []:
+        try:
+            body = json.loads(path.read_bytes())
+        except ValueError:
+            continue  # being written at this moment
+        if not matches_plan(body, folder.parent.name, plan, expected):
+            continue
+        key = (body["stage"], body["index"] or 0)
+        done[key] = done.get(key, False) or body["status"] == "passed"
+    out = {}
+    for stage, rows in tasks().items():
+        state = [done.get((stage, i)) for i in range(len(rows))]
+        out[stage] = {
+            "tasks": len(rows),
+            "passed": sum(s is True for s in state),
+            "unfinished": [i for i, s in enumerate(state) if s is not True],
+            "not_started": [i for i, s in enumerate(state) if s is None],
+        }
+    return out
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    sub.add_parser("plan")
-    sub.add_parser("sources")
+    sub.add_parser("plan", help="Stages, task counts and partitions")
+    sub.add_parser("sources", help="Original datasets and their digest, for approval")
+    sub.add_parser("models", help="Model snapshots and their digest, for approval")
+    sub.add_parser("progress", help="Finished and unfinished tasks of the current run")
     sub.add_parser("reference").add_argument("folder", type=Path)
     preview = sub.add_parser("task")
     preview.add_argument("stage")
     preview.add_argument("index", type=int)
-    probe = sub.add_parser("probe")
-    probe.add_argument("stage", choices=OPERATIONS)
+    sub.add_parser("run").add_argument("stage", choices=tasks())
     render = sub.add_parser("render")
     render.add_argument("stage")
     for option in ("project", "run", "account", "python"):
@@ -358,21 +432,22 @@ def main():
     render.add_argument("--minutes", required=True, type=int)
     render.add_argument("--concurrency", type=int, default=1)
     render.add_argument("--sha256")
+    render.add_argument("--only", type=int, nargs="+")
     render.add_argument("--after", dest="dependencies", nargs="+", default=[])
-    args = vars(parser.parse_args())
+    args = vars(parser.parse_args(argv))
     action = args.pop("action")
     if action == "plan":
         stages = tasks()
         result = {
             "plan_sha256": digest(stages),
-            "research_execution": False,
             "stages": {
                 s: dict(
+                    experiments=sorted({experiment(s, row) for row in rows}),
                     tasks=len(rows),
                     partition=partition(s),
                     cpus_per_task=site.CPUS[partition(s)],
-                    executable=s in OPERATIONS,
-                    requires_source_approval=s in (PREPARE, MODEL),
+                    enabled=enabled(s),
+                    requires_approval=s in (PREPARE, MODELS),
                 )
                 for s, rows in stages.items()
             },
@@ -380,14 +455,20 @@ def main():
     elif action == "sources":
         plan = sofia_inputs.source_plan()
         result = {"source_plan_sha256": digest(plan), "access_verified": False, **plan}
+    elif action == "models":
+        from decisionsubtext import prepared
+
+        result = {"model_plan_sha256": approval(MODELS), "models": prepared.model_plan()}
     elif action == "reference":
         result = sofia_inputs.references(args["folder"], sofia_inputs.source_plan())
     elif action == "task":
-        result = describe(**args, stages=tasks())
+        result = describe(**args)
     elif action == "render":
         result = command(**args)
+    elif action == "progress":
+        result = progress()
     else:
-        result = preflight(**args)
+        result = execute(**args)
     print(json.dumps(result, indent=2, allow_nan=False))
 
 
