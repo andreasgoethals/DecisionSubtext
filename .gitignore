@@ -11,10 +11,6 @@ dist/
 .ipynb_checkpoints/
 .mypy_cache/
 
-# Publish only individually reviewed Markdown summaries.
-/output/*
-!/output/All_Results.md
-!/output/CAPTIONS.md
 output_*/
 data/
 archive/
@@ -32,9 +28,13 @@ checkpoints/
 *.bin
 
 # Credentials and local configuration
-secrets/
+secrets
 .env
 .env.*
+# Only these exact example names are candidates for review.
+!.env.example
+!.env.sample
+!.env.template
 *.local.json
 .vsc-storage.local.json
 
@@ -84,6 +84,7 @@ history.md
 # Local credentials and signing material
 .envrc
 .netrc
+_netrc
 .pypirc
 .git-credentials
 .ssh/
@@ -95,13 +96,50 @@ history.md
 *.pfx
 *.jks
 *.kdbx
+credentials
+.credentials
+.credentials.*
+!.credentials.example
 credentials.json
+credentials.yaml
+credentials.yml
+credentials.toml
+credentials.txt
 credentials.local.*
 kaggle.json
+# Hugging Face login files and local token files
+token
+stored_tokens
+.token
+.token.txt
+token.txt
 token.json
+hf_token
+hf_token.txt
+.hf_token
+.hf_token.txt
+tabpfn_token
+tabpfn_token.txt
+.tabpfn_token
+.tabpfn_token.txt
+
+# Local secret files
+secret.json
+secret.yaml
+secret.yml
+secret.toml
+secret.txt
 secrets.json
 secrets.yaml
 secrets.yml
+secrets.toml
+secrets.txt
+.secret.*
+.secrets
+*.secret
+*.secrets.*
+!.secret.example
+!.secrets.example
 *.local.yaml
 *.local.yml
 *.local.toml
@@ -119,8 +157,6 @@ id_dsa
 *.kaggle.json
 *.tfstate*
 *.env
-*.secret
-*.secrets.*
 **/.ipython/
 **/.jupyter/
 
@@ -140,6 +176,11 @@ desktop.ini
 *.bak
 *.tmp
 *.pending
+
+# Publish only individually reviewed Markdown summaries.
+/output/*
+!/output/All_Results.md
+!/output/CAPTIONS.md
 
 # Generated outputs, local stores and recovery packages
 /runs/
